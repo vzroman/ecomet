@@ -339,7 +339,6 @@ handle_cast(Request,State) ->
   {noreply, State}.
 
 handle_info({notify, Log}, State0) ->
-  ?LOGDEBUG("notify ~p",[Log]),
   try
     State = notify(Log, State0),
     {noreply, State}
@@ -1817,17 +1816,6 @@ send_notification(#notification{
   read = Read,
   fields = Fields
 })->
-  ?LOGDEBUG("send_notification: ~p",[#{
-    oid => OID,
-    client_id => ClientID,
-    subs_id => SubsID,
-    actor => Actor,
-    action => Action,
-    no_feedback => NoFeedback,
-    updates => Updates,
-    subs_fields => SubsFields,
-    fields => Fields
-  }]),
   if
     ClientID =:= Actor, NoFeedback =:= true->
       ignore;
@@ -1844,7 +1832,6 @@ send_notification(#notification{
           if
             length(SubscriptionUpdates) > 0->
               Update = Read( Updates, Fields ),
-              ?LOGDEBUG("send update: action update, Client ~p, SubsID ~p, OID ~p, Update ~p",[ClientID, SubsID, OID, Update]),
               catch ClientID ! ?SUBSCRIPTION(SubsID, update, OID, Update);
             true ->
               ignore
@@ -1852,10 +1839,8 @@ send_notification(#notification{
         Action =:= create ->
           AllFields = ordsets:from_list(maps:keys(Fields)),
           Update = Read(AllFields, Fields),
-          ?LOGDEBUG("send update: action create Client ~p, SubsID ~p, OID ~p, Update ~p",[ClientID, SubsID, OID, Update]),
           catch ClientID ! ?SUBSCRIPTION(SubsID, create, OID, Update);
         Action =:= delete ->
-          ?LOGDEBUG("send update: action delete Client ~p, SubsID ~p, OID ~p",[ClientID, SubsID, OID]),
           catch ClientID ! ?SUBSCRIPTION(SubsID, delete, OID, #{})
       end
   end,
@@ -2223,7 +2208,7 @@ verify_query_add_oid(
       queries = Queries0#{Ref => Query},
       objects = Objects
     },
-    ?LOGINFO("subscription object verification add object ~p to query ~p",[OID,Ref]),
+    ?LOGDEBUG("subscription object verification add object ~p to query ~p",[OID,Ref]),
     queries_notify(
       [Ref],
       #{
@@ -2271,7 +2256,7 @@ verify_query_delete_oid(
     Set = ecomet_resultset:remove_oid(OID, Set0),
     Query = Query0#query{set = Set},
     Objects = remove_queries_from_object(#{Ref => Query0}, OID, Objects0),
-    ?LOGINFO("subscription object verification remove object ~p from query ~p",[OID,Ref]),
+    ?LOGDEBUG("subscription object verification remove object ~p from query ~p",[OID,Ref]),
     State0#state{
       queries = Queries0#{Ref => Query},
       objects = Objects
@@ -2315,7 +2300,7 @@ verify_object_state(
     true ->
       verify_object_fields(OID, Object, Fields, State0);
     _->
-      ?LOGINFO("subscription object verification delete object ~p",[OID]),
+      ?LOGDEBUG("subscription object verification delete object ~p",[OID]),
       notify(#{oid => OID, self => undefined, action => delete}, State0)
   end.
 
@@ -2340,7 +2325,7 @@ verify_object_fields(OID, Object, Fields, State0)->
     0 ->
       State0;
     _->
-      ?LOGINFO(
+      ?LOGDEBUG(
         "subscription object verification update object ~p fields ~p",
         [OID, maps:keys(ChangedFields)]
       ),
