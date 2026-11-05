@@ -1015,16 +1015,25 @@ save(#object{oid=OID,pattern = P}=Object, Handler)->
 
   ecomet_transaction:dict_put( #{ {OID, handler} => Handler }),
 
-  % Run behaviours
-  [ case erlang:function_exported(Behaviour,Handler,1) of
-      true ->
-        Behaviour:Handler(Object);
-      _ ->
-        ?LOGWARNING("invalid behaviour ~p:~p",[Behaviour, Handler])
-  end || Behaviour <- ecomet_pattern:get_behaviours(?map(P)) ],
+  try
+    % Run behaviours
+    [ case erlang:function_exported(Behaviour,Handler,1) of
+        true ->
+          Behaviour:Handler(Object);
+        _ ->
+          ?LOGWARNING("invalid behaviour ~p:~p",[Behaviour, Handler])
+    end || Behaviour <- ecomet_pattern:get_behaviours(?map(P)) ],
 
-  % Confirm the commit
-  ecomet_transaction:log( OID, {Object, Handler} ),
+    % Confirm the commit
+    ecomet_transaction:log( OID, {Object, Handler} )
+  after
+    if
+      Handler =:= on_edit ->
+        ecomet_transaction:dict_remove([{OID, handler}]);
+      true ->
+        ignore
+    end
+  end,
 
   % The result
   ok.
