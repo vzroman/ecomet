@@ -31,10 +31,7 @@
 %%        Query API
 %%=================================================================
 -export([
-  init_query/3,
-  add_query_client/2,
-  remove_query_client/3,
-  destroy_query_client/2,
+  update_queries/1,
   global_update/2
 ]).
 
@@ -185,39 +182,55 @@ broadcast_nodes([], _OID, _Message)->
 %%=================================================================
 %%        Query API
 %%=================================================================
-init_query(Ref, Subscription, InitSet)->
-  % Group the set by workers
+update_queries([])->
+  ok;
+update_queries(Operations)->
+  Workers = [?NAME(N) || N <- ecomet_subscription_pool:get_workers()],
+
+  % Group the operations by workers, each worker gets its part of the initial sets
   ByWorkers =
-    ecomet_resultset:foldl(
-      fun(OID, Acc)->
-        Worker = ?WORKER(OID),
-        WorkerAcc0= maps:get(Worker, Acc),
-        Acc#{
-          Worker => ecomet_resultset:add_oid(OID, WorkerAcc0)
-        }
+    lists:foldl(
+      fun
+        ({init_query, Ref, Subscription, InitSet}, Acc)->
+          Sets = split_set(InitSet, Workers),
+          maps:map(
+            fun(Worker, WorkerOperations)->
+              [{init_query, Ref, Subscription, maps:get(Worker, Sets)}|WorkerOperations]
+            end,
+            Acc
+          );
+        (Operation, Acc)->
+          maps:map(
+            fun(_Worker, WorkerOperations)->
+              [Operation|WorkerOperations]
+            end,
+            Acc
+          )
       end,
-      maps:from_list([{?NAME(N), ecomet_resultset:new()}|| N <- ecomet_subscription_pool:get_workers()]),
-      InitSet
+      maps:from_list([{Worker, []} || Worker <- Workers]),
+      Operations
     ),
 
   maps:foreach(
-    fun(Worker, Set)->
-      gen_server:cast(Worker, {init_query, Ref, Subscription, Set})
+    fun(Worker, WorkerOperations)->
+      gen_server:cast(Worker, {update_queries, lists:reverse(WorkerOperations)})
     end,
-    ByWorkers),
+    ByWorkers
+  ),
   ok.
 
-add_query_client(Ref, Subscription)->
-  [gen_server:cast(?NAME(N), {add_query_client, Ref, Subscription}) || N <-ecomet_subscription_pool:get_workers()],
-  ok.
-
-remove_query_client(Ref, ClientID, SubsID)->
-  [gen_server:cast(?NAME(N), {remove_query_client, Ref, ClientID, SubsID}) || N <-ecomet_subscription_pool:get_workers()],
-  ok.
-
-destroy_query_client(ClientID, Refs)->
-  [gen_server:cast(?NAME(N), {destroy_query_client, ClientID, Refs}) || N <-ecomet_subscription_pool:get_workers()],
-  ok.
+split_set(Set, Workers)->
+  ecomet_resultset:foldl(
+    fun(OID, Acc)->
+      Worker = ?WORKER(OID),
+      WorkerSet0 = maps:get(Worker, Acc),
+      Acc#{
+        Worker => ecomet_resultset:add_oid(OID, WorkerSet0)
+      }
+    end,
+    maps:from_list([{Worker, ecomet_resultset:new()}|| Worker <- Workers]),
+    Set
+  ).
 
 global_update(Update, Version)->
   [gen_server:cast(?NAME(N), {global_update, Update, Version}) || N <-ecomet_subscription_pool:get_workers()],
@@ -268,49 +281,10 @@ handle_cast({unsubscribe, Client, SubsID}, State0) ->
       {noreply, State0}
   end;
 
-handle_cast({init_query, Ref, Subscription, Set}, State0) ->
-  ?LOGDEBUG("init_query: Ref ~p, Subscription ~p",[Ref, Subscription]),
-  try
-    State = add_query(Ref, Subscription, Set, State0),
-    {noreply, State}
-  catch
-    _:E:S->
-      ?LOGERROR("add new query error: ~p, stack ~p",[E,S]),
-      {noreply, State0}
-  end;
-
-handle_cast({add_query_client, Ref, Subscription}, State0) ->
-  ?LOGDEBUG("add_query_client: Ref ~p, Subscription ~p",[Ref, Subscription]),
-  try
-    State = add_query_client(Ref, Subscription, State0),
-    {noreply, State}
-  catch
-    _:E:S->
-      ?LOGERROR("~p add query client error: ~p, stack ~p",[Ref,E,S]),
-      {noreply, State0}
-  end;
-
-handle_cast({remove_query_client, Ref, ClientID, SubsID}, State0) ->
-  ?LOGDEBUG("remove_query_client: Ref ~p, ClientID ~p, SubsID ~p",[Ref, ClientID, SubsID]),
-  try
-    State = remove_query_client(Ref, ClientID, SubsID, State0),
-    {noreply, State}
-  catch
-    _:E:S->
-      ?LOGERROR("remove query client error: ~p, stack ~p",[E,S]),
-      {noreply, State0}
-  end;
-
-handle_cast({destroy_query_client, ClientID, Refs}, State0) ->
-  ?LOGDEBUG("destroy_query_client: ClientID ~p, Refs ~p",[ClientID, Refs]),
-  try
-    State = destroy_query_client(ClientID, Refs, State0),
-    {noreply, State}
-  catch
-    _:E:S->
-      ?LOGERROR("destroy query client error: ~p, stack ~p",[E,S]),
-      {noreply, State0}
-  end;
+handle_cast({update_queries, Operations}, State0) ->
+  ?LOGDEBUG("update_queries: ~p",[Operations]),
+  State = update_queries(Operations, State0),
+  {noreply, State};
 
 handle_cast({global_update, Update, Version}, State0) ->
   ?LOGDEBUG("global_update: Update ~p",[Update]),
@@ -460,6 +434,28 @@ destroy_client(
 %-------------------------------------------------------------------
 %  Query subscriptions
 %-------------------------------------------------------------------
+update_queries([Operation|Rest], State0)->
+  State =
+    try
+      update_query(Operation, State0)
+    catch
+      _:E:S->
+        ?LOGERROR("update query error: ~p, stack ~p",[E,S]),
+        State0
+    end,
+  update_queries(Rest, State);
+update_queries([], State)->
+  State.
+
+update_query({init_query, Ref, Subscription, Set}, State)->
+  add_query(Ref, Subscription, Set, State);
+update_query({add_query_client, Ref, Subscription}, State)->
+  add_query_client(Ref, Subscription, State);
+update_query({remove_query_client, Ref, ClientID, SubsID}, State)->
+  remove_query_client(Ref, ClientID, SubsID, State);
+update_query({destroy_query_client, ClientID, Refs}, State)->
+  destroy_query_client(ClientID, Refs, State).
+
 add_query(
     Ref,
     Subscription = #subscribe{

@@ -3712,7 +3712,8 @@ query_wait_test(Config)->
     end,
 
   %---------------Object meets the conditions---------------------------
-  ok = ecomet_subscription_object:init_query(
+  ok = ecomet_subscription_object:update_queries([{
+    init_query,
     Q1_ref,
     #subscribe{
       id = id1,
@@ -3730,7 +3731,7 @@ query_wait_test(Config)->
       }
     },
     ecomet_resultset:new()
-  ),
+  }]),
   timer:sleep(100),
 
   ?assertEqual(
@@ -3839,7 +3840,8 @@ query_wait_test(Config)->
   ),
 
   %---------------Object doesn't meet the conditions---------------------------
-  ok = ecomet_subscription_object:init_query(
+  ok = ecomet_subscription_object:update_queries([{
+    init_query,
     Q2_ref,
     #subscribe{
       id = id2,
@@ -3857,7 +3859,7 @@ query_wait_test(Config)->
       }
     },
     ecomet_resultset:new()
-  ),
+  }]),
   timer:sleep(100),
 
   ?assertEqual(
@@ -3938,7 +3940,8 @@ query_global_sync_gap_test(_Config)->
     }
   }),
 
-  {Version1, Global1} = ecomet_subscription_query:global_snapshot_data(),
+  % The subscription is handled after the call is confirmed
+  {Version1, Global1} = wait_global_snapshot(?SET_ADD(Tag, Global0), Version0 + 1, 1000),
   ?assertEqual(true, Version1 >= (Version0 + 1)),
   ?assertEqual(true, gb_sets:is_member(Tag, Global1)),
   ?assertEqual(

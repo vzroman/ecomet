@@ -71,6 +71,14 @@
   db
 }).
 
+-record(batch,{
+  state,
+  init,
+  destroy,
+  operations,
+  subscribes
+}).
+
 -define(key(S),#query_id{
   dbs = S#subscribe.dbs,
   fields = S#subscribe.deps,
@@ -83,10 +91,7 @@
 subscribe(Subscription=#subscribe{ })->
   case whereis(?MODULE) of
     PID when is_pid(PID) ->
-      case gen_server:call(?MODULE, Subscription, ?CALL_TIMEOUT) of
-        ok -> ok;
-        {error, Error} -> throw(Error)
-      end;
+      gen_server:call(?MODULE, Subscription, ?CALL_TIMEOUT);
     _->
       throw(subscriptions_off)
   end.
@@ -297,55 +302,29 @@ init([]) ->
 %%===================================================================
 %% OTP generic server callbacks
 %%===================================================================
-handle_call(#subscribe{} = Subscription, _From, State0) ->
-  try
-    TS0 = erlang:system_time(millisecond),
-    ?LOGINFO("DEBUG: subscribe ~p",[Subscription]),
-    State = add_subscription(Subscription, State0),
-    ?LOGINFO("DEBUG: duration: ~p, subscribe ~p",[erlang:system_time(millisecond) - TS0, Subscription]),
-    {reply, ok, State}
-  catch
-    _:E:S->
-      ?LOGERROR("add object subscription error: ~p, stack ~p",[E,S]),
-      {reply, {error, E}, State0}
-  end;
+handle_call(#subscribe{} = Subscription, From, State0) ->
+  % The request is confirmed as soon as it is received, errors are only logged
+  gen_server:reply(From, ok),
+  Requests = receive_requests([{subscribe, Subscription}]),
+  State = handle_requests(Requests, State0),
+  {noreply, State};
 handle_call(Request, From, State) ->
   ?LOGWARNING("unexpected call request ~p from ~p", [Request, From]),
   {reply, ok, State}.
 
 handle_cast({unsubscribe, Client, SubsID}, State0) ->
-  try
-    TS0 = erlang:system_time(millisecond),
-    ?LOGINFO("DEBUG: unsubscribe ~p",[{Client, SubsID}]),
-    State = remove_subscription(Client, SubsID, State0),
-    global_update(),
-    ?LOGINFO("DEBUG: duration: ~p, unsubscribe ~p",[erlang:system_time(millisecond) - TS0, {Client, SubsID}]),
-    {noreply, State}
-  catch
-    _:E:S->
-      ?LOGERROR("remove object subscription error: ~p, stack ~p",[E,S]),
-      global_reset_update(),
-      {noreply, State0}
-  end;
+  Requests = receive_requests([{unsubscribe, Client, SubsID}]),
+  State = handle_requests(Requests, State0),
+  {noreply, State};
 
 handle_cast(Request,State) ->
   ?LOGWARNING("unexpected cast request ~p", [Request]),
   {noreply, State}.
 
 handle_info({'DOWN', _Ref, process, Client, _Reason}, State0) ->
-  try
-    TS0 = erlang:system_time(millisecond),
-    ?LOGINFO("DEBUG: down ~p",[Client]),
-    State = destroy_client(Client, State0),
-    global_update(),
-    ?LOGINFO("DEBUG: duration: ~p, down ~p",[erlang:system_time(millisecond) - TS0, Client]),
-    {noreply, State}
-  catch
-    _:E:S->
-      ?LOGERROR("remove object subscription error: ~p, stack ~p",[E,S]),
-      global_reset_update(),
-      {noreply, State0}
-  end;
+  Requests = receive_requests([{down, Client}]),
+  State = handle_requests(Requests, State0),
+  {noreply, State};
 
 handle_info(Info, State) ->
   ?LOGWARNING("unexpected info event ~p", [Info]),
@@ -359,6 +338,211 @@ code_change(_OldVsn, State, _Extra) ->
 
 
 %-------------------------------------------------------------------
+%  Requests batch
+%-------------------------------------------------------------------
+receive_requests(Acc)->
+  % Pick up all the pending requests to handle them as a group
+  receive
+    {'$gen_call', From, #subscribe{} = Subscription}->
+      gen_server:reply(From, ok),
+      receive_requests([{subscribe, Subscription}|Acc]);
+    {'$gen_cast', {unsubscribe, Client, SubsID}}->
+      receive_requests([{unsubscribe, Client, SubsID}|Acc]);
+    {'DOWN', _Ref, process, Client, _Reason}->
+      receive_requests([{down, Client}|Acc])
+  after 0->
+    lists:reverse(Acc)
+  end.
+
+handle_requests(Requests, State0)->
+  try
+    TS0 = erlang:system_time(millisecond),
+    ?LOGINFO("DEBUG: requests ~p",[length(Requests)]),
+    State = apply_requests(Requests, State0),
+    ?LOGINFO("DEBUG: duration: ~p, requests ~p",[erlang:system_time(millisecond) - TS0, length(Requests)]),
+    State
+  catch
+    _:E:S->
+      ?LOGERROR("subscription requests error: ~p, stack ~p",[E,S]),
+      global_reset_update(),
+      State0
+  end.
+
+apply_requests(Requests, State)->
+
+  Batch0 = #batch{
+    state = State,
+    init = #{},
+    destroy = #{},
+    operations = [],
+    subscribes = []
+  },
+
+  Batch =
+    lists:foldl(
+      fun(Request, Acc)->
+        apply_request(Request, Acc)
+      end,
+      Batch0,
+      Requests
+    ),
+
+  commit(Batch).
+
+apply_request({subscribe, Subscription}, Batch)->
+  add_subscription(Subscription, Batch);
+apply_request({unsubscribe, ClientID, SubsID}, Batch)->
+  remove_subscription(ClientID, SubsID, Batch);
+apply_request({down, ClientID}, Batch)->
+  destroy_client(ClientID, Batch).
+
+commit(
+    #batch{
+      state = State0 = #state{
+        queries = Queries0
+      },
+      init = Init,
+      destroy = Destroy,
+      operations = Operations0,
+      subscribes = Subscribes
+    }
+)->
+
+  % Index the new queries, remove the destroyed ones
+  Adds =
+    maps:fold(
+      fun(Ref, _Subscription, Acc)->
+        #query{
+          index = Index
+        } = maps:get(Ref, Queries0),
+        [{Ref, Index}|Acc]
+      end,
+      [],
+      Init
+    ),
+  Removes = [{Ref, Index} || {Ref, #query{index = Index}} <- maps:to_list(Destroy)],
+
+  update_index(Adds, Removes),
+  global_update(),
+
+  % Prepare the initial sets of the new queries
+  {InitSets, Failed} = init_queries(Init),
+
+  % Rollback the queries failed to initialize
+  State = rollback_queries(Failed, State0, Subscribes),
+
+  % Update the workers
+  #state{
+    queries = Queries
+  } = State,
+  Operations = commit_operations(lists:reverse(Operations0), InitSets, Queries, Destroy),
+  ecomet_subscription_object:update_queries(Operations),
+
+  State.
+
+init_queries(Init)->
+  maps:fold(
+    fun(Ref, #subscribe{ dbs = DBs, conditions = Conditions }, {SetsAcc, FailedAcc})->
+      try
+        InitSet = ecomet_query:system(DBs, rs, Conditions),
+        {SetsAcc#{ Ref => InitSet }, FailedAcc}
+      catch
+        _:E:S->
+          ?LOGERROR("init query error: ~p, stack ~p",[E,S]),
+          {SetsAcc, [{Ref, E}|FailedAcc]}
+      end
+    end,
+    {#{}, []},
+    Init
+  ).
+
+rollback_queries([], State, _Subscribes)->
+  State;
+rollback_queries(
+    Failed,
+    State0 = #state{
+      queries = Queries0,
+      key2ref = Key2Ref0
+    },
+    Subscribes
+)->
+
+  FailedQueries = [{Ref, maps:get(Ref, Queries0)} || {Ref, _Error} <- Failed],
+
+  update_index([], [{Ref, Index} || {Ref, #query{index = Index}} <- FailedQueries]),
+  global_update(),
+
+  Queries = maps:without([Ref || {Ref, _Query} <- FailedQueries], Queries0),
+  Key2Ref = maps:without([Key || {_Ref, #query{key = Key}} <- FailedQueries], Key2Ref0),
+
+  State1 = State0#state{
+    queries = Queries,
+    key2ref = Key2Ref
+  },
+
+  % Remove the failed subscriptions from the clients
+  FailedRefs = maps:from_list(Failed),
+  lists:foldl(
+    fun({Ref, #subscribe{client = ClientID, id = SubsID}}, Acc)->
+      case maps:is_key(Ref, FailedRefs) of
+        true ->
+          rollback_client(ClientID, SubsID, Ref, Acc);
+        _->
+          Acc
+      end
+    end,
+    State1,
+    Subscribes
+  ).
+
+rollback_client(
+    ClientID,
+    SubsID,
+    Ref,
+    State = #state{
+      clients = Clients
+    }
+)->
+  % The subscription could be replaced within the batch
+  case sub2ref(ClientID, SubsID, Clients) of
+    Ref ->
+      remove_client(ClientID, SubsID, State);
+    _->
+      State
+  end.
+
+commit_operations(Operations, InitSets, Queries, Destroy)->
+  % Skip the operations on the queries that are not initialized:
+  % created and destroyed within the batch or failed to initialize
+  IsQuery =
+    fun(Ref)->
+      maps:is_key(Ref, Queries) orelse maps:is_key(Ref, Destroy)
+    end,
+  lists:filtermap(
+    fun
+      ({init_query, Ref, Subscription})->
+        case InitSets of
+          #{Ref := InitSet}->
+            {true, {init_query, Ref, Subscription, InitSet}};
+          _->
+            false
+        end;
+      ({add_query_client, Ref, _Subscription})->
+        IsQuery(Ref);
+      ({remove_query_client, Ref, _ClientID, _SubsID})->
+        IsQuery(Ref);
+      ({destroy_query_client, ClientID, Refs0})->
+        case [Ref || Ref <- Refs0, IsQuery(Ref)] of
+          []->
+            false;
+          Refs->
+            {true, {destroy_query_client, ClientID, Refs}}
+        end
+    end,
+    Operations
+  ).
+
+%-------------------------------------------------------------------
 %  Add new subscription
 %-------------------------------------------------------------------
 add_subscription(
@@ -366,12 +550,14 @@ add_subscription(
       client = ClientID,
       id = SubsID
     },
-    State0 = #state{
-      clients = Clients
+    Batch0 = #batch{
+      state = #state{
+        clients = Clients
+      },
+      subscribes = Subscribes
     }
 )->
-
-  State =
+  try
     case Clients of
       #{
         ClientID := #client{
@@ -382,42 +568,73 @@ add_subscription(
       } ->
         throw({not_unique_subscription, SubsID});
       _->
-        State1 = add_query_client(Subscription, State0),
-        add_client(Subscription, State1)
+        ok
     end,
 
-  State.
+    {Ref, Batch = #batch{
+      state = State
+    }} = add_query_client(Subscription, Batch0),
+
+    Batch#batch{
+      state = add_client(Ref, Subscription, State),
+      subscribes = [{Ref, Subscription}|Subscribes]
+    }
+  catch
+    _:E:S->
+      ?LOGERROR("add query subscription error: ~p, stack ~p",[E,S]),
+      Batch0
+  end.
 
 remove_subscription(
     ClientID,
     SubsID,
-    State0
+    Batch0 = #batch{
+      state = #state{
+        clients = Clients
+      }
+    }
 )->
 
-  State1 = remove_query_client(ClientID, SubsID, State0),
-  State = remove_client(ClientID, SubsID, State1),
+  Ref = sub2ref(ClientID, SubsID, Clients),
+  if
+    is_reference( Ref ) ->
+      Batch = #batch{
+        state = State,
+        operations = Operations
+      } = remove_query_clients(Ref, 1, Batch0),
 
-  State.
+      Batch#batch{
+        state = remove_client(ClientID, SubsID, State),
+        operations = [{remove_query_client, Ref, ClientID, SubsID}|Operations]
+      };
+    true ->
+      Batch0
+  end.
 
 add_query_client(
     Subscription,
-    State0 = #state{
-      key2ref = Key2Ref
+    Batch = #batch{
+      state = #state{
+        key2ref = Key2Ref
+      }
     }
 )->
   Key = ?key(Subscription),
   case Key2Ref of
     #{Key := Ref} ->
-      add_query_client(Ref, Subscription, State0);
+      {Ref, add_query_client(Ref, Subscription, Batch)};
     _->
-      init_query(Key, Subscription, State0)
+      init_query(Key, Subscription, Batch)
   end.
 
 add_query_client(
     Ref,
     Subscription,
-    State0 = #state{
-      queries = Queries0
+    Batch = #batch{
+      state = State0 = #state{
+        queries = Queries0
+      },
+      operations = Operations
     }
 )->
 
@@ -433,10 +650,11 @@ add_query_client(
     Ref => Query
   },
 
-  ecomet_subscription_object:add_query_client(Ref, Subscription),
-
-  State0#state{
-    queries = Queries
+  Batch#batch{
+    state = State0#state{
+      queries = Queries
+    },
+    operations = [{add_query_client, Ref, Subscription}|Operations]
   }.
 
 init_query(
@@ -445,9 +663,13 @@ init_query(
       conditions = Conditions0,
       dbs = DBs
     },
-    State0 = #state{
-      key2ref = Key2Ref0,
-      queries = Queries0
+    Batch = #batch{
+      state = State0 = #state{
+        key2ref = Key2Ref0,
+        queries = Queries0
+      },
+      init = Init,
+      operations = Operations
     }
 )->
   %-------Create new query---------------------
@@ -464,95 +686,94 @@ init_query(
     end,
   Index = compile_index( Tags, IndexDBs ),
 
-  try
-    build_index(Index, Ref),
-    global_update(),
+  Subscription = Subscription0#subscribe{
+    conditions = Conditions
+  },
 
-    % Prepare initial set
-    InitSet = ecomet_query:system(DBs,rs,Conditions0),
-    Subscription = Subscription0#subscribe{
-      conditions = Conditions
-    },
+  Query = #query{
+    key = Key,
+    count = 1,
+    index = Index
+  },
 
-    ecomet_subscription_object:init_query(Ref, Subscription, InitSet),
+  Queries = Queries0#{
+    Ref => Query
+  },
 
-    Query = #query{
-      key = Key,
-      count = 1,
-      index = Index
-    },
+  Key2Ref = Key2Ref0#{
+    Key => Ref
+  },
 
-    Queries = Queries0#{
-      Ref => Query
-    },
-
-    Key2Ref = Key2Ref0#{
-      Key => Ref
-    },
-
-    State0#state{
+  {Ref, Batch#batch{
+    state = State0#state{
       key2ref = Key2Ref,
       queries = Queries
-    }
-  catch
-    Class:Reason:Stack ->
-      catch destroy_index(Index, Ref),
-      global_update(),
-      erlang:raise(Class, Reason, Stack)
-  end.
+    },
+    init = Init#{
+      Ref => Subscription0
+    },
+    operations = [{init_query, Ref, Subscription}|Operations]
+  }}.
 
-remove_query_client(
-    ClientID,
-    SubsID,
-    State0 = #state{
-      clients = Clients,
-      key2ref = Key2Ref0,
-      queries = Queries0
+remove_query_clients(
+    Ref,
+    RefCount,
+    Batch = #batch{
+      state = State0 = #state{
+        key2ref = Key2Ref0,
+        queries = Queries0
+      },
+      init = Init0,
+      destroy = Destroy0
     }
 )->
 
-  Ref = sub2ref(ClientID, SubsID, Clients),
+  Query0 = #query{
+    key = Key,
+    count = Count0
+  } = maps:get(Ref, Queries0),
+
+  Count = Count0 - RefCount,
   if
-    is_reference( Ref ) ->
-      Query0= #query{
-        key = Key,
-        count = Count0,
-        index = Index
-      } = maps:get(Ref, Queries0),
+    Count > 0->
+      Query = Query0#query{
+        count = Count
+      },
+      Queries = Queries0#{
+        Ref => Query
+      },
 
-      Count = Count0 - 1,
-      Queries =
-        if
-          Count > 0->
-            Query = Query0#query{
-              count = Count
-            },
-            Queries0#{
-              Ref => Query
-            };
-          true ->
-            destroy_index(Index, Ref),
-            maps:remove(Ref, Queries0)
-        end,
-
-      Key2Ref =
-        case maps:is_key(Ref, Queries) of
-          true -> Key2Ref0;
-          _-> maps:remove(Key, Key2Ref0)
-        end,
-
-      ecomet_subscription_object:remove_query_client(Ref, ClientID, SubsID),
-
-      State0#state{
-        queries = Queries,
-        key2ref = Key2Ref
+      Batch#batch{
+        state = State0#state{
+          queries = Queries
+        }
       };
-
     true ->
-      State0
+      % The query is left without subscriptions
+      Queries = maps:remove(Ref, Queries0),
+      Key2Ref = maps:remove(Key, Key2Ref0),
+
+      {Init, Destroy} =
+        case maps:is_key(Ref, Init0) of
+          true ->
+            % The query is created within the batch, it is not indexed yet
+            {maps:remove(Ref, Init0), Destroy0};
+          _->
+            {Init0, Destroy0#{ Ref => Query0 }}
+        end,
+
+      Batch#batch{
+        state = State0#state{
+          key2ref = Key2Ref,
+          queries = Queries
+        },
+        init = Init,
+        destroy = Destroy
+      }
   end.
 
 add_client(
+    Ref,
     Subscription = #subscribe{
       client = ClientID
     },
@@ -563,24 +784,22 @@ add_client(
 
   case maps:is_key(ClientID, Clients) of
     true ->
-      add_client_sub(Subscription, State);
+      add_client_sub(Ref, Subscription, State);
     _->
-      init_client(Subscription, State)
+      init_client(Ref, Subscription, State)
   end.
 
 add_client_sub(
-    Subscription=#subscribe{
+    Ref,
+    #subscribe{
       client = ClientID,
       id = SubsID
     },
     State0 = #state{
-      key2ref = Key2Ref,
       clients = Clients0
     }
 )->
 
-
-  Ref = maps:get(?key(Subscription), Key2Ref),
   % Add new subscription to the existing client
   Client0 = #client{
     subs = Subs0
@@ -602,17 +821,16 @@ add_client_sub(
   }.
 
 init_client(
-    Subscription = #subscribe{
+    Ref,
+    #subscribe{
       client = ClientID,
       id = SubsID
     },
     State0 = #state{
-      key2ref = Key2Ref,
       clients = Clients0
     }
 )->
   % Add new client
-  Ref = maps:get(?key(Subscription), Key2Ref),
   Subs = #{
     SubsID => Ref
   },
@@ -673,8 +891,10 @@ remove_client(
 
 destroy_client(
     ClientID,
-    State0 = #state{
-      clients = Clients0
+    Batch0 = #batch{
+      state = #state{
+        clients = Clients0
+      }
     }
 )->
   case Clients0 of
@@ -683,73 +903,42 @@ destroy_client(
         subs = Subs
       }
     } ->
-      State = remove_client_queries(ClientID, Subs, State0),
+      % Group the client subscriptions by queries
+      RefCounts =
+        maps:fold(
+          fun(_SubsID, Ref, Acc)->
+            Count = maps:get(Ref, Acc, 0),
+            Acc#{
+              Ref => Count + 1
+            }
+          end,
+          #{},
+          Subs
+        ),
 
-      Clients = maps:remove(ClientID, Clients0),
+      Batch = #batch{
+        state = State = #state{
+          clients = Clients
+        },
+        operations = Operations
+      } =
+        maps:fold(
+          fun(Ref, RefCount, Acc)->
+            remove_query_clients(Ref, RefCount, Acc)
+          end,
+          Batch0,
+          RefCounts
+        ),
 
-      State#state{
-        clients = Clients
+      Batch#batch{
+        state = State#state{
+          clients = maps:remove(ClientID, Clients)
+        },
+        operations = [{destroy_query_client, ClientID, maps:keys(RefCounts)}|Operations]
       };
     _->
-      State0
+      Batch0
   end.
-
-remove_client_queries(
-    ClientID,
-    Subs,
-    State0 = #state{
-      key2ref = Key2Ref0,
-      queries = Queries0
-    }
-)->
-
-  % Group the client subscriptions by queries
-  RefCounts =
-    maps:fold(
-      fun(_SubsID, Ref, Acc)->
-        Count = maps:get(Ref, Acc, 0),
-        Acc#{
-          Ref => Count + 1
-        }
-      end,
-      #{},
-      Subs
-    ),
-
-  % Remove the client subscriptions from the queries,
-  % the queries left without subscriptions are destroyed
-  {Queries, Destroy} =
-    maps:fold(
-      fun(Ref, RefCount, {QueriesAcc, DestroyAcc})->
-        Query0 = #query{
-          count = Count0
-        } = maps:get(Ref, QueriesAcc),
-
-        Count = Count0 - RefCount,
-        if
-          Count > 0->
-            Query = Query0#query{
-              count = Count
-            },
-            {QueriesAcc#{ Ref => Query }, DestroyAcc};
-          true ->
-            {maps:remove(Ref, QueriesAcc), [{Ref, Query0}|DestroyAcc]}
-        end
-      end,
-      {Queries0, []},
-      RefCounts
-    ),
-
-  destroy_index([{Ref, Index} || {Ref, #query{index = Index}} <- Destroy]),
-
-  Key2Ref = maps:without([Key || {_Ref, #query{key = Key}} <- Destroy], Key2Ref0),
-
-  ecomet_subscription_object:destroy_query_client(ClientID, maps:keys(RefCounts)),
-
-  State0#state{
-    queries = Queries,
-    key2ref = Key2Ref
-  }.
 
 %%------------------------------------------------------------
 %%  Search engine
@@ -777,43 +966,25 @@ compile_index([{[Tag|_]=And,Not}|Rest], DBs)->
 compile_index([], _DBs)->
   [].
 
-build_index([#index{tag = Tag}=Index|Rest], ID)->
-  case ets:lookup(?S_INDEX,{tag,Tag}) of
-    [{_,Indexes}]->
-      case Indexes of
-        #{Index := Subscribers} ->
-          ets:insert(?S_INDEX,{ {tag,Tag}, Indexes#{ Index => ordsets:add_element(ID,Subscribers) }});
-        _->
-          ets:insert(?S_INDEX,{ {tag,Tag}, Indexes#{ Index => [ID] }})
-      end;
-    []->
-      ets:insert(?S_INDEX,{ {tag,Tag}, #{ Index => [ID] }}),
-      global_set(Tag)
-  end,
-  build_index(Rest, ID);
-build_index([], _ID)->
-  ok.
-
-destroy_index(Index, ID)->
-  destroy_index([{ID, Index}]).
-
-destroy_index(QueriesIndex)->
+update_index(Adds, Removes)->
   % Group the index entries by tags to update each tag once
-  ByTag = group_index(QueriesIndex, #{}),
-  maps:foreach(
-    fun(Tag, Removes)->
-      destroy_tag_index(Tag, Removes)
+  AddsByTag = group_index(Adds, #{}),
+  RemovesByTag = group_index(Removes, #{}),
+  Tags = maps:keys(maps:merge(AddsByTag, RemovesByTag)),
+  lists:foreach(
+    fun(Tag)->
+      update_tag_index(Tag, maps:get(Tag, AddsByTag, []), maps:get(Tag, RemovesByTag, []))
     end,
-    ByTag
+    Tags
   ).
 
 group_index([{ID, QueryIndex}|Rest], Acc0)->
   Acc =
     lists:foldl(
       fun(#index{tag = Tag}=Index, TagAcc)->
-        Removes = maps:get(Tag, TagAcc, []),
+        Entries = maps:get(Tag, TagAcc, []),
         TagAcc#{
-          Tag => [{Index, ID}|Removes]
+          Tag => [{Index, ID}|Entries]
         }
       end,
       Acc0,
@@ -823,36 +994,54 @@ group_index([{ID, QueryIndex}|Rest], Acc0)->
 group_index([], Acc)->
   Acc.
 
-destroy_tag_index(Tag, Removes)->
-  case ets:lookup(?S_INDEX,{tag,Tag}) of
-    [{_,Indexes0}]->
-      Indexes =
-        lists:foldl(
-          fun({Index, ID}, Acc)->
-            case Acc of
-              #{Index := Subscribers}->
-                case ordsets:del_element( ID, Subscribers ) of
-                  [] ->
-                    maps:remove(Index, Acc);
-                  Subscribers1->
-                    Acc#{ Index => Subscribers1 }
-                end;
-              _->
-                Acc
-            end
-          end,
-          Indexes0,
-          Removes
-        ),
-      case maps:size( Indexes ) of
-        0 ->
-          ets:delete(?S_INDEX,{tag,Tag}),
-          global_reset( Tag );
-        _->
-          ets:insert(?S_INDEX, { {tag,Tag}, Indexes })
-      end;
-    []->
-      global_reset(Tag)
+update_tag_index(Tag, Adds, Removes)->
+
+  Indexes0 =
+    case ets:lookup(?S_INDEX,{tag,Tag}) of
+      [{_,TagIndexes}]-> TagIndexes;
+      []-> #{}
+    end,
+
+  Indexes1 =
+    lists:foldl(
+      fun({Index, ID}, Acc)->
+        case Acc of
+          #{Index := Subscribers}->
+            case ordsets:del_element( ID, Subscribers ) of
+              [] ->
+                maps:remove(Index, Acc);
+              Subscribers1->
+                Acc#{ Index => Subscribers1 }
+            end;
+          _->
+            Acc
+        end
+      end,
+      Indexes0,
+      Removes
+    ),
+
+  Indexes =
+    lists:foldl(
+      fun({Index, ID}, Acc)->
+        Subscribers = maps:get(Index, Acc, []),
+        Acc#{ Index => ordsets:add_element(ID, Subscribers) }
+      end,
+      Indexes1,
+      Adds
+    ),
+
+  case {map_size( Indexes0 ), map_size( Indexes )} of
+    {0, 0}->
+      global_reset( Tag );
+    {_, 0}->
+      ets:delete(?S_INDEX,{tag,Tag}),
+      global_reset( Tag );
+    {0, _}->
+      ets:insert(?S_INDEX, { {tag,Tag}, Indexes }),
+      global_set( Tag );
+    _->
+      ets:insert(?S_INDEX, { {tag,Tag}, Indexes })
   end.
 
 global_set(Tag)->

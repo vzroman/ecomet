@@ -54,6 +54,7 @@
   transform_test/1,
   index_test/1,
   destroy_client_test/1,
+  batch_test/1,
   query_get/3
 ]).
 
@@ -62,7 +63,8 @@ all()->
   [
     transform_test,
     index_test,
-    destroy_client_test
+    destroy_client_test,
+    batch_test
   ].
 
 groups()->
@@ -234,13 +236,13 @@ transform_test(_Config) ->
   ?assertEqual(true, lists:member({process,Client2}, Monitors2)),
 
   %---------------Third subscription----------------------------
-  ?assertThrow(
-    {not_unique_subscription, id1},
-    ecomet_subscription_query:subscribe(Subscribe1#subscribe{
-      client = Client2,
-      conditions = {<<"f2">>,'=', value2}
-    })
-  ),
+  % The duplicate subscription is confirmed but only logged, the state is not changed
+  ok = ecomet_subscription_query:subscribe(Subscribe1#subscribe{
+    client = Client2,
+    conditions = {<<"f2">>,'=', value2}
+  }),
+  ?assertEqual(State2, sys:get_state(QueryServer)),
+
   Subscribe3 = Subscribe1#subscribe{
     id = id2,
     client = Client2,
@@ -858,9 +860,266 @@ destroy_client_test(_Config) ->
   catch meck:unload(ecomet_query),
   ok.
 
+batch_test(_Config) ->
+  catch meck:unload(ecomet_query),
+  catch meck:unload(ecomet_schema),
+  meck:new(ecomet_query, [passthrough]),
+  meck:expect(ecomet_query, system, fun ?MODULE:query_get/3),
+  meck:new(ecomet_schema, [passthrough]),
+  meck:expect(ecomet_schema, get_db_tags, fun(_DB)->[] end),
+  mock_schema_subscribe(),
+
+  ok = ensure_subscription_sup_started(),
+
+  QueryServer = whereis(ecomet_subscription_query),
+  EmptyQueryState = #state{
+    queries = #{},
+    key2ref = #{},
+    clients = #{}
+  },
+  ?assertEqual(EmptyQueryState, sys:get_state(QueryServer)),
+  ?assertEqual([], ets:tab2list(?S_INDEX)),
+
+  Client1 = spawn(fun()-> timer:sleep(infinity) end),
+  Client2 = spawn(fun()-> timer:sleep(infinity) end),
+  Client3 = spawn(fun()-> timer:sleep(infinity) end),
+
+  % The queries A and B exist before the batch
+  SubscribeA1 = batch_subscribe(a1, Client1, <<"batch_a">>),
+  SubscribeB2 = batch_subscribe(b2, Client2, <<"batch_b">>),
+  ok = ecomet_subscription_query:subscribe(SubscribeA1),
+  ok = ecomet_subscription_query:subscribe(SubscribeB2),
+  timer:sleep(100),
+
+  #state{
+    key2ref = Key2Ref1
+  } = sys:get_state(QueryServer),
+  ARef = maps:get(?key(SubscribeA1), Key2Ref1),
+  BRef = maps:get(?key(SubscribeB2), Key2Ref1),
+  Version1 = ecomet_subscription_query:global_snapshot_version(),
+
+  %----------------The batch--------------------------------------
+  % The server is suspended, the pending requests pile up in the mailbox
+  % and are handled as one batch on resume
+  SubscribeC1 = batch_subscribe(c1, Client1, <<"batch_c">>),
+  SubscribeC2 = batch_subscribe(c2, Client2, <<"batch_c">>),
+  SubscribeA3 = batch_subscribe(a3, Client3, <<"batch_a">>),
+  SubscribeD1 = batch_subscribe(d1, Client1, <<"batch_d">>),
+  SubscribeBad1 = (batch_subscribe(bad1, Client1, <<"bad_f">>))#subscribe{
+    conditions = {<<"bad_f">>,'=',<<"bad_v">>}
+  },
+  SubscribeBad3 = SubscribeBad1#subscribe{
+    id = bad3,
+    client = Client3
+  },
+  SubscribeE1 = batch_subscribe(bad1, Client1, <<"batch_e">>),
+
+  sys:suspend(QueryServer),
+
+  % new query C, the second subscription joins it within the batch
+  CallerC1 = pending_subscribe(QueryServer, SubscribeC1),
+  CallerC2 = pending_subscribe(QueryServer, SubscribeC2),
+  % new client of the existing query A
+  CallerA3 = pending_subscribe(QueryServer, SubscribeA3),
+  % the query B is left without subscriptions
+  pending_unsubscribe(QueryServer, Client2, b2),
+  % duplicate subscription
+  CallerA1Dup = pending_subscribe(QueryServer, SubscribeA1),
+  % the query D is created and destroyed within the batch
+  CallerD1 = pending_subscribe(QueryServer, SubscribeD1),
+  pending_unsubscribe(QueryServer, Client1, d1),
+  % the query fails to initialize and is rolled back,
+  % meanwhile client1 reuses the subscription id for the new query E
+  CallerBad1 = pending_subscribe(QueryServer, SubscribeBad1),
+  CallerBad3 = pending_subscribe(QueryServer, SubscribeBad3),
+  pending_unsubscribe(QueryServer, Client1, bad1),
+  CallerE1 = pending_subscribe(QueryServer, SubscribeE1),
+  % re-subscribe with the same id within the batch
+  pending_unsubscribe(QueryServer, Client3, a3),
+  CallerA3Again = pending_subscribe(QueryServer, SubscribeA3),
+  % client2 is down within the batch
+  pending_down(QueryServer, Client2),
+
+  sys:resume(QueryServer),
+
+  % Every request is confirmed, the failed ones are only logged
+  ?assertEqual(ok, subscribe_result(CallerC1)),
+  ?assertEqual(ok, subscribe_result(CallerC2)),
+  ?assertEqual(ok, subscribe_result(CallerA3)),
+  ?assertEqual(ok, subscribe_result(CallerA1Dup)),
+  ?assertEqual(ok, subscribe_result(CallerD1)),
+  ?assertEqual(ok, subscribe_result(CallerBad1)),
+  ?assertEqual(ok, subscribe_result(CallerBad3)),
+  ?assertEqual(ok, subscribe_result(CallerE1)),
+  ?assertEqual(ok, subscribe_result(CallerA3Again)),
+  timer:sleep(100),
+
+  #state{
+    queries = Queries2,
+    key2ref = Key2Ref2,
+    clients = Clients2
+  } = sys:get_state(QueryServer),
+
+  CRef = maps:get(?key(SubscribeC1), Key2Ref2),
+  ERef = maps:get(?key(SubscribeE1), Key2Ref2),
+  ?assertEqual(
+    #{
+      ?key(SubscribeA1) => ARef,
+      ?key(SubscribeC1) => CRef,
+      ?key(SubscribeE1) => ERef
+    },
+    Key2Ref2
+  ),
+  #{
+    ARef := #query{ count = 2 },
+    CRef := #query{ count = 1 },
+    ERef := #query{ count = 1 }
+  } = Queries2,
+  ?assertEqual(3, map_size(Queries2)),
+
+  #{
+    Client1 := #client{
+      subs = Client1Subs
+    },
+    Client3 := #client{
+      subs = Client3Subs
+    }
+  } = Clients2,
+  ?assertEqual(2, map_size(Clients2)),
+  ?assertEqual(
+    #{
+      a1 => ARef,
+      c1 => CRef,
+      bad1 => ERef
+    },
+    Client1Subs
+  ),
+  ?assertEqual(
+    #{
+      a3 => ARef
+    },
+    Client3Subs
+  ),
+
+  {monitors, Monitors2} = erlang:process_info(QueryServer, monitors),
+  ?assertEqual(true, lists:member({process,Client1}, Monitors2)),
+  ?assertEqual(false, lists:member({process,Client2}, Monitors2)),
+  ?assertEqual(true, lists:member({process,Client3}, Monitors2)),
+
+  AIndex = expected_index(SubscribeA1#subscribe.conditions, SubscribeA1#subscribe.dbs),
+  BIndex = expected_index(SubscribeB2#subscribe.conditions, SubscribeB2#subscribe.dbs),
+  CIndex = expected_index(SubscribeC1#subscribe.conditions, SubscribeC1#subscribe.dbs),
+  DIndex = expected_index(SubscribeD1#subscribe.conditions, SubscribeD1#subscribe.dbs),
+  EIndex = expected_index(SubscribeE1#subscribe.conditions, SubscribeE1#subscribe.dbs),
+  BadIndex = expected_index(SubscribeBad1#subscribe.conditions, SubscribeBad1#subscribe.dbs),
+  assert_indexes_present(AIndex, ARef),
+  assert_indexes_present(CIndex, CRef),
+  assert_indexes_present(EIndex, ERef),
+  assert_indexes_removed(BIndex, BRef),
+  assert_indexes_removed(DIndex, undefined),
+  assert_indexes_absent(BadIndex),
+
+  % One global update for the batch and one for the rollback of the failed query
+  ?assertEqual(Version1 + 2, ecomet_subscription_query:global_snapshot_version()),
+  assert_workers_global(indexes_global([AIndex, CIndex, EIndex])),
+  assert_workers_queries(#{
+    ARef => #{
+      Client1 => [a1],
+      Client3 => [a3]
+    },
+    CRef => #{
+      Client1 => [c1]
+    },
+    ERef => #{
+      Client1 => [bad1]
+    }
+  }),
+
+  %----------------Group subscribe--------------------------------
+  ManySubscribes = [
+    (batch_subscribe({many, I}, Client1, <<"batch_many">>))#subscribe{
+      conditions = {<<"many_",(integer_to_binary(I))/binary>>,'=',<<"v">>}
+    }
+    || I <- lists:seq(1, 50)
+  ],
+  ManyIndexes = [
+    expected_index(S#subscribe.conditions, S#subscribe.dbs)
+    || S <- ManySubscribes
+  ],
+
+  sys:suspend(QueryServer),
+  ManyCallers = [pending_subscribe(QueryServer, S) || S <- ManySubscribes],
+  sys:resume(QueryServer),
+
+  [?assertEqual(ok, subscribe_result(Caller)) || Caller <- ManyCallers],
+  timer:sleep(100),
+
+  #state{
+    queries = Queries3,
+    key2ref = Key2Ref3
+  } = sys:get_state(QueryServer),
+  ?assertEqual(53, map_size(Queries3)),
+  lists:foreach(
+    fun({S, Index})->
+      Ref = maps:get(?key(S), Key2Ref3),
+      #{ Ref := #query{ count = 1 } } = Queries3,
+      assert_indexes_present(Index, Ref)
+    end,
+    lists:zip(ManySubscribes, ManyIndexes)
+  ),
+
+  % One global update for the whole batch
+  ?assertEqual(Version1 + 3, ecomet_subscription_query:global_snapshot_version()),
+  assert_workers_global(indexes_global([AIndex, CIndex, EIndex | ManyIndexes])),
+
+  %----------------Group unsubscribe------------------------------
+  sys:suspend(QueryServer),
+  [pending_unsubscribe(QueryServer, Client1, ID) || #subscribe{ id = ID } <- ManySubscribes],
+  sys:resume(QueryServer),
+  timer:sleep(100),
+
+  #state{
+    queries = Queries4,
+    clients = Clients4
+  } = sys:get_state(QueryServer),
+  ?assertEqual(Queries2, Queries4),
+  ?assertEqual(Clients2, Clients4),
+  [assert_indexes_absent(Index) || Index <- ManyIndexes],
+
+  ?assertEqual(Version1 + 4, ecomet_subscription_query:global_snapshot_version()),
+  assert_workers_global(indexes_global([AIndex, CIndex, EIndex])),
+  assert_workers_queries(#{
+    ARef => #{
+      Client1 => [a1],
+      Client3 => [a3]
+    },
+    CRef => #{
+      Client1 => [c1]
+    },
+    ERef => #{
+      Client1 => [bad1]
+    }
+  }),
+
+  %----------------Clean up---------------------------------------
+  exit(Client1, shutdown),
+  exit(Client3, shutdown),
+  timer:sleep(100),
+
+  ?assertEqual(EmptyQueryState, sys:get_state(QueryServer)),
+  ?assertEqual([], ets:tab2list(?S_INDEX)),
+  assert_workers_global(?EMPTY_SET),
+  assert_workers_queries(#{}),
+
+  catch meck:unload(ecomet_schema),
+  catch meck:unload(ecomet_query),
+  ok.
+
 %--------------------------------------------------------------
 % Mocking
 %--------------------------------------------------------------
+query_get(_DBs,_Fields, {<<"bad_f">>,'=',_Value})->
+  throw(bad_query);
 query_get(_DBs,_Fields, _Conditions)->
   ecomet_resultset:new().
 
@@ -968,3 +1227,74 @@ assert_find_refs(Log, Global, ExpectedRefs)->
 remove_one_tag(Set)->
   [_Tag|Rest] = gb_sets:to_list(Set),
   ?NEW_SET(Rest).
+
+batch_subscribe(ID, Client, Field)->
+  #subscribe{
+    id = ID,
+    client = Client,
+    dbs = [root],
+    read = fun maps:with/2,
+    deps = [Field],
+    % the queries share the first tag as production queries share .readgroups
+    conditions = {'AND',[
+      {<<"batch_shared">>,'=',<<"v">>},
+      {Field,'=',<<"v">>}
+    ]},
+    params = #{
+      stateless => true,
+      no_feedback => false
+    }
+  }.
+
+% The server is suspended, the request is queued in its mailbox
+pending_subscribe(QueryServer, Subscription)->
+  Parent = self(),
+  Len0 = message_queue_len(QueryServer),
+  Caller = spawn(fun()->
+    Parent ! {self(), catch ecomet_subscription_query:subscribe(Subscription)}
+  end),
+  wait_message_queue_len(QueryServer, Len0 + 1),
+  Caller.
+
+pending_unsubscribe(QueryServer, Client, SubsID)->
+  Len0 = message_queue_len(QueryServer),
+  ecomet_subscription_query:unsubscribe(Client, SubsID),
+  wait_message_queue_len(QueryServer, Len0 + 1).
+
+pending_down(QueryServer, Client)->
+  Len0 = message_queue_len(QueryServer),
+  exit(Client, kill),
+  wait_message_queue_len(QueryServer, Len0 + 1).
+
+message_queue_len(PID)->
+  {message_queue_len, Len} = erlang:process_info(PID, message_queue_len),
+  Len.
+
+wait_message_queue_len(PID, Len)->
+  case message_queue_len(PID) of
+    Len -> ok;
+    _-> timer:sleep(1), wait_message_queue_len(PID, Len)
+  end.
+
+subscribe_result(Caller)->
+  receive
+    {Caller, Result}-> Result
+  after 5000->
+    timeout
+  end.
+
+assert_indexes_removed(Indexes, Ref)->
+  lists:foreach(
+    fun(#index{tag = Tag} = Index)->
+      case ets:lookup(?S_INDEX, {tag, Tag}) of
+        [{_, TagIndexes}]->
+          ?assertEqual(false, maps:is_key(Index, TagIndexes)),
+          Subscribers = lists:append(maps:values(TagIndexes)),
+          ?assertEqual(false, ordsets:is_element(Ref, Subscribers));
+        []->
+          ok
+      end
+    end,
+    Indexes
+  ).
+
