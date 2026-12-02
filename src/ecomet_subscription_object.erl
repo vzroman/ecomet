@@ -34,8 +34,7 @@
   init_query/3,
   add_query_client/2,
   remove_query_client/3,
-  global_set/2,
-  global_reset/2
+  global_update/2
 ]).
 
 %%=================================================================
@@ -215,12 +214,8 @@ remove_query_client(Ref, ClientID, SubsID)->
   [gen_server:cast(?NAME(N), {remove_query_client, Ref, ClientID, SubsID}) || N <-ecomet_subscription_pool:get_workers()],
   ok.
 
-global_set(Tag, Version)->
-  [gen_server:cast(?NAME(N), {global_set, Tag, Version}) || N <-ecomet_subscription_pool:get_workers()],
-  ok.
-
-global_reset(Tag, Version)->
-  [gen_server:cast(?NAME(N), {global_reset, Tag, Version}) || N <-ecomet_subscription_pool:get_workers()],
+global_update(Update, Version)->
+  [gen_server:cast(?NAME(N), {global_update, Update, Version}) || N <-ecomet_subscription_pool:get_workers()],
   ok.
 
 %%=================================================================
@@ -301,21 +296,10 @@ handle_cast({remove_query_client, Ref, ClientID, SubsID}, State0) ->
       {noreply, State0}
   end;
 
-handle_cast({global_set, Tag, Version}, State0) ->
-  ?LOGDEBUG("global_set: Tag ~p",[Tag]),
+handle_cast({global_update, Update, Version}, State0) ->
+  ?LOGDEBUG("global_update: Update ~p",[Update]),
   try
-    State = apply_global_set(Tag, Version, State0),
-    {noreply, State}
-  catch
-    _:E:S->
-      ?LOGERROR("add new query error: ~p, stack ~p",[E,S]),
-      {noreply, State0}
-  end;
-
-handle_cast({global_reset, Tag, Version}, State0) ->
-  ?LOGDEBUG("global_reset: Tag ~p",[Tag]),
-  try
-    State = apply_global_reset(Tag, Version, State0),
+    State = apply_global_update(Update, Version, State0),
     {noreply, State}
   catch
     _:E:S->
@@ -1343,8 +1327,8 @@ remove_query_from_object(
     queries = Queries
   }.
 
-apply_global_set(
-    Tag,
+apply_global_update(
+    {Add, Del},
     Version,
     State0 = #state{
       global = Global0,
@@ -1355,28 +1339,12 @@ apply_global_set(
     V when (not is_integer(V)) orelse (V =< LocalVersion) ->
       State0;
     V when V =:= (LocalVersion + 1) ->
+      Global = ?SET_ANDNOT(
+        ?SET_OR(Global0,Add),
+        Del
+      ),
       State0#state{
-        global = ?SET_ADD(Tag, Global0),
-        global_version = V
-      };
-    _ ->
-      sync_global_snapshot(State0)
-  end.
-
-apply_global_reset(
-    Tag,
-    Version,
-    State0 = #state{
-      global = Global0,
-      global_version = LocalVersion
-    }
-)->
-  case Version of
-    V when (not is_integer(V)) orelse (V =< LocalVersion) ->
-      State0;
-    V when V =:= (LocalVersion + 1) ->
-      State0#state{
-        global = ?SET_DEL(Tag, Global0),
+        global = Global,
         global_version = V
       };
     _ ->

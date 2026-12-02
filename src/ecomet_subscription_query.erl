@@ -278,7 +278,7 @@ init([]) ->
   ets:new(?S_GLOBAL,[
     named_table,
     protected,
-    set,
+    ordered_set,
     {read_concurrency, true},
     {write_concurrency,true}
   ]),
@@ -298,9 +298,11 @@ init([]) ->
 %% OTP generic server callbacks
 %%===================================================================
 handle_call(#subscribe{} = Subscription, _From, State0) ->
-
   try
+    TS0 = erlang:system_time(millisecond),
+    ?LOGINFO("DEBUG: subscribe ~p",[Subscription]),
     State = add_subscription(Subscription, State0),
+    ?LOGINFO("DEBUG: duration: ~p, subscribe ~p",[erlang:system_time(millisecond) - TS0, Subscription]),
     {reply, ok, State}
   catch
     _:E:S->
@@ -313,11 +315,16 @@ handle_call(Request, From, State) ->
 
 handle_cast({unsubscribe, Client, SubsID}, State0) ->
   try
+    TS0 = erlang:system_time(millisecond),
+    ?LOGINFO("DEBUG: unsubscribe ~p",[{Client, SubsID}]),
     State = remove_subscription(Client, SubsID, State0),
+    global_update(),
+    ?LOGINFO("DEBUG: duration: ~p, unsubscribe ~p",[erlang:system_time(millisecond) - TS0, {Client, SubsID}]),
     {noreply, State}
   catch
     _:E:S->
       ?LOGERROR("remove object subscription error: ~p, stack ~p",[E,S]),
+      global_reset_update(),
       {noreply, State0}
   end;
 
@@ -327,11 +334,16 @@ handle_cast(Request,State) ->
 
 handle_info({'DOWN', _Ref, process, Client, _Reason}, State0) ->
   try
+    TS0 = erlang:system_time(millisecond),
+    ?LOGINFO("DEBUG: down ~p",[Client]),
     State = destroy_client(Client, State0),
+    global_update(),
+    ?LOGINFO("DEBUG: duration: ~p, down ~p",[erlang:system_time(millisecond) - TS0, Client]),
     {noreply, State}
   catch
     _:E:S->
       ?LOGERROR("remove object subscription error: ~p, stack ~p",[E,S]),
+      global_reset_update(),
       {noreply, State0}
   end;
 
@@ -454,6 +466,7 @@ init_query(
 
   try
     build_index(Index, Ref),
+    global_update(),
 
     % Prepare initial set
     InitSet = ecomet_query:system(DBs,rs,Conditions0),
@@ -484,6 +497,7 @@ init_query(
   catch
     Class:Reason:Stack ->
       catch destroy_index(Index, Ref),
+      global_update(),
       erlang:raise(Class, Reason, Stack)
   end.
 
@@ -758,34 +772,46 @@ destroy_index([], _ID)->
   ok.
 
 global_set(Tag)->
-  {Version0, Global0} = global_snapshot_data(),
-  case gb_sets:is_member(Tag, Global0) of
-    true ->
-      ok;
-    false ->
-      Global = ?SET_ADD(Tag, Global0),
-      Version = Version0 + 1,
-      ets:insert(?S_GLOBAL, [
-        {?GLOBAL_SNAPSHOT_VERSION, Version},
-        {?GLOBAL_SNAPSHOT_DATA, {Version,Global}}
-      ]),
-      ecomet_subscription_object:global_set(Tag, Version)
-  end.
+  ets:insert(?S_GLOBAL, {{'@tag', Tag}, true}).
 
 global_reset(Tag)->
-  {Version0, Global0} = global_snapshot_data(),
-  case gb_sets:is_member(Tag, Global0) of
-    false ->
+  ets:insert(?S_GLOBAL, {{'@tag', Tag}, false}).
+
+global_update()->
+  case global_tags(ets:first_lookup(?S_GLOBAL),{[],[]}) of
+    {[],[]}->
       ok;
-    true ->
-      Global = ?SET_DEL(Tag, Global0),
+    {Add, Del}->
+      AddSet = ?NEW_SET(Add),
+      DelSet = ?NEW_SET(Del),
+      {Version0, Global0} = global_snapshot_data(),
+      Global = ?SET_ANDNOT(
+        ?SET_OR(Global0,AddSet),
+        DelSet
+      ),
       Version = Version0 + 1,
       ets:insert(?S_GLOBAL, [
         {?GLOBAL_SNAPSHOT_VERSION, Version},
         {?GLOBAL_SNAPSHOT_DATA, {Version,Global}}
       ]),
-      ecomet_subscription_object:global_reset(Tag, Version)
+      ecomet_subscription_object:global_update({AddSet,DelSet}, Version)
   end.
+
+global_tags({{'@tag',Tag}=Key,[{_,true}]}, {Add,Del})->
+  ets:delete(?S_GLOBAL,Key),
+  global_tags(ets:next_lookup(?S_GLOBAL, Key),{[Tag|Add],Del});
+global_tags({{'@tag',Tag}=Key,[{_,false}]}, {Add,Del})->
+  ets:delete(?S_GLOBAL,Key),
+  global_tags(ets:next_lookup(?S_GLOBAL, Key),{Add,[Tag|Del]});
+global_tags(_, Acc)->
+  Acc.
+
+global_reset_update()->
+  ets:select_delete(?S_GLOBAL,[{
+    {{'@tag','_'},'_'},
+    [],
+    [true]
+  }]).
 
 %---------------------------------------------------------
 % Utilities
