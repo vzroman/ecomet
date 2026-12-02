@@ -674,25 +674,82 @@ remove_client(
 destroy_client(
     ClientID,
     State0 = #state{
-      clients = Clients
+      clients = Clients0
     }
 )->
-  case Clients of
+  case Clients0 of
     #{
       ClientID := #client{
         subs = Subs
       }
     } ->
-      lists:foldl(
-        fun(SubsID, Acc)->
-          remove_subscription(ClientID, SubsID, Acc)
-        end,
-        State0,
-        maps:keys(Subs)
-      );
+      State = remove_client_queries(ClientID, Subs, State0),
+
+      Clients = maps:remove(ClientID, Clients0),
+
+      State#state{
+        clients = Clients
+      };
     _->
       State0
   end.
+
+remove_client_queries(
+    ClientID,
+    Subs,
+    State0 = #state{
+      key2ref = Key2Ref0,
+      queries = Queries0
+    }
+)->
+
+  % Group the client subscriptions by queries
+  RefCounts =
+    maps:fold(
+      fun(_SubsID, Ref, Acc)->
+        Count = maps:get(Ref, Acc, 0),
+        Acc#{
+          Ref => Count + 1
+        }
+      end,
+      #{},
+      Subs
+    ),
+
+  % Remove the client subscriptions from the queries,
+  % the queries left without subscriptions are destroyed
+  {Queries, Destroy} =
+    maps:fold(
+      fun(Ref, RefCount, {QueriesAcc, DestroyAcc})->
+        Query0 = #query{
+          count = Count0
+        } = maps:get(Ref, QueriesAcc),
+
+        Count = Count0 - RefCount,
+        if
+          Count > 0->
+            Query = Query0#query{
+              count = Count
+            },
+            {QueriesAcc#{ Ref => Query }, DestroyAcc};
+          true ->
+            {maps:remove(Ref, QueriesAcc), [{Ref, Query0}|DestroyAcc]}
+        end
+      end,
+      {Queries0, []},
+      RefCounts
+    ),
+
+  destroy_index([{Ref, Index} || {Ref, #query{index = Index}} <- Destroy]),
+
+  Key2Ref = maps:without([Key || {_Ref, #query{key = Key}} <- Destroy], Key2Ref0),
+
+  ecomet_subscription_object:destroy_query_client(ClientID, maps:keys(RefCounts)),
+
+  State0#state{
+    queries = Queries,
+    key2ref = Key2Ref
+  }.
 
 %%------------------------------------------------------------
 %%  Search engine
@@ -737,39 +794,66 @@ build_index([#index{tag = Tag}=Index|Rest], ID)->
 build_index([], _ID)->
   ok.
 
-destroy_index([#index{tag = Tag}=Index|Rest], ID )->
+destroy_index(Index, ID)->
+  destroy_index([{ID, Index}]).
+
+destroy_index(QueriesIndex)->
+  % Group the index entries by tags to update each tag once
+  ByTag = group_index(QueriesIndex, #{}),
+  maps:foreach(
+    fun(Tag, Removes)->
+      destroy_tag_index(Tag, Removes)
+    end,
+    ByTag
+  ).
+
+group_index([{ID, QueryIndex}|Rest], Acc0)->
+  Acc =
+    lists:foldl(
+      fun(#index{tag = Tag}=Index, TagAcc)->
+        Removes = maps:get(Tag, TagAcc, []),
+        TagAcc#{
+          Tag => [{Index, ID}|Removes]
+        }
+      end,
+      Acc0,
+      QueryIndex
+    ),
+  group_index(Rest, Acc);
+group_index([], Acc)->
+  Acc.
+
+destroy_tag_index(Tag, Removes)->
   case ets:lookup(?S_INDEX,{tag,Tag}) of
-    [{_,Indexes}]->
-      case Indexes of
-        #{Index := Subscribers}->
-          case ordsets:del_element( ID, Subscribers ) of
-            [] ->
-              Indexes1 = maps:remove(Index, Indexes),
-              case maps:size( Indexes1 ) of
-                0 ->
-                  ets:delete(?S_INDEX,{tag,Tag}),
-                  global_reset( Tag );
-                _->
-                  ets:insert(?S_INDEX, { {tag,Tag}, Indexes1 })
-              end;
-            Subscribers1->
-              ets:insert(?S_INDEX, { {tag,Tag}, Indexes#{ Index => Subscribers1 } })
-          end;
+    [{_,Indexes0}]->
+      Indexes =
+        lists:foldl(
+          fun({Index, ID}, Acc)->
+            case Acc of
+              #{Index := Subscribers}->
+                case ordsets:del_element( ID, Subscribers ) of
+                  [] ->
+                    maps:remove(Index, Acc);
+                  Subscribers1->
+                    Acc#{ Index => Subscribers1 }
+                end;
+              _->
+                Acc
+            end
+          end,
+          Indexes0,
+          Removes
+        ),
+      case maps:size( Indexes ) of
+        0 ->
+          ets:delete(?S_INDEX,{tag,Tag}),
+          global_reset( Tag );
         _->
-          case maps:size(Indexes) of
-            0->
-              ets:delete(?S_INDEX,{tag,Tag}),
-              global_reset( Tag );
-            _->
-              ignore
-          end
+          ets:insert(?S_INDEX, { {tag,Tag}, Indexes })
       end;
     []->
       global_reset(Tag)
-  end,
-  destroy_index(Rest, ID);
-destroy_index([], _ID)->
-  ok.
+  end.
 
 global_set(Tag)->
   ets:insert(?S_GLOBAL, {{'@tag', Tag}, true}).

@@ -53,6 +53,7 @@
 -export([
   transform_test/1,
   index_test/1,
+  destroy_client_test/1,
   query_get/3
 ]).
 
@@ -60,7 +61,8 @@
 all()->
   [
     transform_test,
-    index_test
+    index_test,
+    destroy_client_test
   ].
 
 groups()->
@@ -689,6 +691,173 @@ index_test(_Config) ->
   catch meck:unload(ecomet_query),
   ok.
 
+destroy_client_test(_Config) ->
+  catch meck:unload(ecomet_query),
+  catch meck:unload(ecomet_schema),
+  meck:new(ecomet_query, [passthrough]),
+  meck:expect(ecomet_query, system, fun ?MODULE:query_get/3),
+  meck:new(ecomet_schema, [passthrough]),
+  meck:expect(ecomet_schema, get_db_tags, fun(_DB)->[] end),
+  mock_schema_subscribe(),
+
+  ok = ensure_subscription_sup_started(),
+
+  QueryServer = whereis(ecomet_subscription_query),
+  EmptyQueryState = #state{
+    queries = #{},
+    key2ref = #{},
+    clients = #{}
+  },
+  ?assertEqual(EmptyQueryState, sys:get_state(QueryServer)),
+  ?assertEqual([], ets:tab2list(?S_INDEX)),
+
+  Client1 = spawn(fun()-> timer:sleep(infinity) end),
+  Client2 = spawn(fun()-> timer:sleep(infinity) end),
+  Read = fun maps:with/2,
+
+  % Client1 has two subscriptions to the shared query, Client2 has one
+  SharedSubscribe = #subscribe{
+    id = shared_a,
+    client = Client1,
+    dbs = [root],
+    read = Read,
+    deps = [<<"shared_f">>],
+    conditions = {<<"shared_f">>,'=',<<"shared_v">>},
+    params = #{
+      stateless => true,
+      no_feedback => false
+    }
+  },
+  % Client1 is the only subscriber of the own query
+  OwnSubscribe = #subscribe{
+    id = own_id,
+    client = Client1,
+    dbs = [root],
+    read = Read,
+    deps = [<<"own_f">>],
+    conditions = {<<"own_f">>,'=',<<"own_v">>},
+    params = #{
+      stateless => true,
+      no_feedback => false
+    }
+  },
+
+  ok = ecomet_subscription_query:subscribe(SharedSubscribe),
+  ok = ecomet_subscription_query:subscribe(SharedSubscribe#subscribe{ id = shared_b }),
+  ok = ecomet_subscription_query:subscribe(OwnSubscribe),
+  ok = ecomet_subscription_query:subscribe(SharedSubscribe#subscribe{ id = shared_c, client = Client2 }),
+  timer:sleep(100),
+
+  SharedKey = ?key(SharedSubscribe),
+  OwnKey = ?key(OwnSubscribe),
+
+  #state{
+    queries = Queries1,
+    key2ref = Key2Ref1,
+    clients = Clients1
+  } = sys:get_state(QueryServer),
+
+  SharedRef = maps:get(SharedKey, Key2Ref1),
+  OwnRef = maps:get(OwnKey, Key2Ref1),
+
+  #{
+    SharedRef := SharedQuery = #query{ count = 3 },
+    OwnRef := #query{ count = 1 }
+  } = Queries1,
+
+  #{
+    Client1 := #client{
+      subs = Client1Subs
+    },
+    Client2 := Client2State = #client{
+      subs = Client2Subs
+    }
+  } = Clients1,
+  ?assertEqual(
+    #{
+      shared_a => SharedRef,
+      shared_b => SharedRef,
+      own_id => OwnRef
+    },
+    Client1Subs
+  ),
+  ?assertEqual(
+    #{
+      shared_c => SharedRef
+    },
+    Client2Subs
+  ),
+
+  SharedIndex = expected_index(SharedSubscribe#subscribe.conditions, SharedSubscribe#subscribe.dbs),
+  OwnIndex = expected_index(OwnSubscribe#subscribe.conditions, OwnSubscribe#subscribe.dbs),
+  assert_indexes_present(SharedIndex, SharedRef),
+  assert_indexes_present(OwnIndex, OwnRef),
+  assert_workers_global(indexes_global([SharedIndex, OwnIndex])),
+  assert_workers_queries(#{
+    SharedRef => #{
+      Client1 => [shared_a, shared_b],
+      Client2 => [shared_c]
+    },
+    OwnRef => #{
+      Client1 => [own_id]
+    }
+  }),
+
+  %----------------Kill client1--------------
+  exit(Client1, shutdown),
+  timer:sleep(100),
+
+  #state{
+    queries = Queries2,
+    key2ref = Key2Ref2,
+    clients = Clients2
+  } = sys:get_state(QueryServer),
+
+  ?assertEqual(
+    #{
+      SharedRef => SharedQuery#query{ count = 1 }
+    },
+    Queries2
+  ),
+  ?assertEqual(
+    #{
+      SharedKey => SharedRef
+    },
+    Key2Ref2
+  ),
+  ?assertEqual(
+    #{
+      Client2 => Client2State
+    },
+    Clients2
+  ),
+
+  {monitors, Monitors2} = erlang:process_info(QueryServer, monitors),
+  ?assertEqual(false, lists:member({process,Client1}, Monitors2)),
+  ?assertEqual(true, lists:member({process,Client2}, Monitors2)),
+
+  assert_indexes_present(SharedIndex, SharedRef),
+  assert_indexes_absent(OwnIndex),
+  assert_workers_global(indexes_global([SharedIndex])),
+  assert_workers_queries(#{
+    SharedRef => #{
+      Client2 => [shared_c]
+    }
+  }),
+
+  %----------------Kill client2--------------
+  exit(Client2, shutdown),
+  timer:sleep(100),
+
+  ?assertEqual(EmptyQueryState, sys:get_state(QueryServer)),
+  ?assertEqual([], ets:tab2list(?S_INDEX)),
+  assert_workers_global(?EMPTY_SET),
+  assert_workers_queries(#{}),
+
+  catch meck:unload(ecomet_schema),
+  catch meck:unload(ecomet_query),
+  ok.
+
 %--------------------------------------------------------------
 % Mocking
 %--------------------------------------------------------------
@@ -765,6 +934,27 @@ assert_workers_global(Global)->
       Worker = whereis(?NAME(N)),
       {state, _, _, _, WorkerGlobal, _WorkerVersion} = sys:get_state(Worker),
       ?assertEqual(gb_sets:to_list(Global), gb_sets:to_list(WorkerGlobal))
+    end,
+    ecomet_subscription_pool:get_workers()
+  ).
+
+assert_workers_queries(Expected)->
+  lists:foreach(
+    fun(N)->
+      Worker = whereis(?NAME(N)),
+      {state, _, _, WorkerQueries, _WorkerGlobal, _WorkerVersion} = sys:get_state(Worker),
+      ?assertEqual(
+        Expected,
+        maps:map(
+          fun(_Ref, {query, _DBs, _Conditions, _Fields, QueryClients, _Set})->
+            maps:map(
+              fun(_ClientID, ClientSubs)-> lists:sort(maps:keys(ClientSubs)) end,
+              QueryClients
+            )
+          end,
+          WorkerQueries
+        )
+      )
     end,
     ecomet_subscription_pool:get_workers()
   ).

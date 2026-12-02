@@ -34,6 +34,7 @@
   init_query/3,
   add_query_client/2,
   remove_query_client/3,
+  destroy_query_client/2,
   global_update/2
 ]).
 
@@ -214,6 +215,10 @@ remove_query_client(Ref, ClientID, SubsID)->
   [gen_server:cast(?NAME(N), {remove_query_client, Ref, ClientID, SubsID}) || N <-ecomet_subscription_pool:get_workers()],
   ok.
 
+destroy_query_client(ClientID, Refs)->
+  [gen_server:cast(?NAME(N), {destroy_query_client, ClientID, Refs}) || N <-ecomet_subscription_pool:get_workers()],
+  ok.
+
 global_update(Update, Version)->
   [gen_server:cast(?NAME(N), {global_update, Update, Version}) || N <-ecomet_subscription_pool:get_workers()],
   ok.
@@ -293,6 +298,17 @@ handle_cast({remove_query_client, Ref, ClientID, SubsID}, State0) ->
   catch
     _:E:S->
       ?LOGERROR("remove query client error: ~p, stack ~p",[E,S]),
+      {noreply, State0}
+  end;
+
+handle_cast({destroy_query_client, ClientID, Refs}, State0) ->
+  ?LOGDEBUG("destroy_query_client: ClientID ~p, Refs ~p",[ClientID, Refs]),
+  try
+    State = destroy_query_client(ClientID, Refs, State0),
+    {noreply, State}
+  catch
+    _:E:S->
+      ?LOGERROR("destroy query client error: ~p, stack ~p",[E,S]),
       {noreply, State0}
   end;
 
@@ -599,6 +615,36 @@ remove_query_client(
       State0
   end.
 
+destroy_query_client(
+    ClientID,
+    [Ref|Rest],
+    State0 = #state{
+      queries = Queries0
+    }
+)->
+  State =
+    case Queries0 of
+      #{ Ref := Query0 = #query{} }->
+        Query = remove_client_from_query(ClientID, Query0),
+        case has_clients( Query ) of
+          true ->
+            Queries = Queries0#{
+              Ref => Query
+            },
+            State0#state{
+              queries = Queries
+            };
+          _->
+            remove_query(Ref, State0)
+        end;
+      _->
+        ?LOGWARNING("attempt to remove client ~p from unknown query ~p",[ClientID, Ref]),
+        State0
+    end,
+  destroy_query_client(ClientID, Rest, State);
+destroy_query_client(_ClientID, [], State)->
+  State.
+
 add_client_to_query(
     #subscribe{
       client = ClientID,
@@ -661,6 +707,17 @@ remove_client_from_query(
     Query0 = #wait_query{}
 )->
   Query0.
+
+remove_client_from_query(
+    ClientID,
+    Query0 = #query{
+      clients = QueryClients0
+    }
+)->
+  QueryClients = maps:remove(ClientID, QueryClients0),
+  Query0#query{
+    clients = QueryClients
+  }.
 
 
 init_query_client(
