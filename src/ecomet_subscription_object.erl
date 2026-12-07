@@ -9,7 +9,6 @@
 -define(NAME(N),list_to_atom("ecomet_subscription_object_"++integer_to_list(N))).
 -define(WORKER(OID, Size), ?NAME(erlang:phash2(OID, Size))).
 -define(WORKER(OID), ?WORKER(OID, ecomet_subscription_pool:get_size())).
--define(GLOBAL_SYNC_CYCLE_MS, 1000).
 
 %%=================================================================
 %%        API
@@ -33,9 +32,7 @@
 -export([
   init_query/3,
   add_query_client/2,
-  remove_query_client/3,
-  global_set/2,
-  global_reset/2
+  remove_query_client/3
 ]).
 
 %%=================================================================
@@ -54,9 +51,7 @@
 -record(state, {
   objects,
   clients,
-  queries,
-  global,
-  global_version
+  queries
 }).
 
 -record(object,{
@@ -215,14 +210,6 @@ remove_query_client(Ref, ClientID, SubsID)->
   [gen_server:cast(?NAME(N), {remove_query_client, Ref, ClientID, SubsID}) || N <-ecomet_subscription_pool:get_workers()],
   ok.
 
-global_set(Tag, Version)->
-  [gen_server:cast(?NAME(N), {global_set, Tag, Version}) || N <-ecomet_subscription_pool:get_workers()],
-  ok.
-
-global_reset(Tag, Version)->
-  [gen_server:cast(?NAME(N), {global_reset, Tag, Version}) || N <-ecomet_subscription_pool:get_workers()],
-  ok.
-
 %%=================================================================
 %%        OTP
 %%=================================================================
@@ -231,13 +218,10 @@ start_link(N)->
 
 
 init([]) ->
-  timer:send_after(?GLOBAL_SYNC_CYCLE_MS, global_sync),
   {ok, #state{
     objects = #{},
     clients = #{},
-    queries = #{},
-    global = ?EMPTY_SET,
-    global_version = 0
+    queries = #{}
   }}.
 
 %%===================================================================
@@ -301,28 +285,6 @@ handle_cast({remove_query_client, Ref, ClientID, SubsID}, State0) ->
       {noreply, State0}
   end;
 
-handle_cast({global_set, Tag, Version}, State0) ->
-  ?LOGDEBUG("global_set: Tag ~p",[Tag]),
-  try
-    State = apply_global_set(Tag, Version, State0),
-    {noreply, State}
-  catch
-    _:E:S->
-      ?LOGERROR("add new query error: ~p, stack ~p",[E,S]),
-      {noreply, State0}
-  end;
-
-handle_cast({global_reset, Tag, Version}, State0) ->
-  ?LOGDEBUG("global_reset: Tag ~p",[Tag]),
-  try
-    State = apply_global_reset(Tag, Version, State0),
-    {noreply, State}
-  catch
-    _:E:S->
-      ?LOGERROR("add new query error: ~p, stack ~p",[E,S]),
-      {noreply, State0}
-  end;
-
 handle_cast(verify, State0) ->
   ?LOGDEBUG("verify subscription object state"),
   try
@@ -347,18 +309,6 @@ handle_info({notify, Log}, State0) ->
       ?LOGERROR("notify error: log ~p, error ~p, stack ~p",[Log,E,S]),
       {noreply, State0}
   end;
-
-handle_info(global_sync, State0) ->
-  State =
-    try
-      sync_global_snapshot(State0)
-    catch
-      _:E:S->
-        ?LOGERROR("global snapshot sync error: ~p, stack ~p",[E,S]),
-        State0
-    end,
-  timer:send_after(?GLOBAL_SYNC_CYCLE_MS, global_sync),
-  {noreply, State};
 
 handle_info({'DOWN', _Ref, process, Client, Reason}, State0) ->
   ?LOGDEBUG("destroy_client ~p, reason ~p",[Client, Reason]),
@@ -1343,64 +1293,6 @@ remove_query_from_object(
     queries = Queries
   }.
 
-apply_global_set(
-    Tag,
-    Version,
-    State0 = #state{
-      global = Global0,
-      global_version = LocalVersion
-    }
-)->
-  case Version of
-    V when (not is_integer(V)) orelse (V =< LocalVersion) ->
-      State0;
-    V when V =:= (LocalVersion + 1) ->
-      State0#state{
-        global = ?SET_ADD(Tag, Global0),
-        global_version = V
-      };
-    _ ->
-      sync_global_snapshot(State0)
-  end.
-
-apply_global_reset(
-    Tag,
-    Version,
-    State0 = #state{
-      global = Global0,
-      global_version = LocalVersion
-    }
-)->
-  case Version of
-    V when (not is_integer(V)) orelse (V =< LocalVersion) ->
-      State0;
-    V when V =:= (LocalVersion + 1) ->
-      State0#state{
-        global = ?SET_DEL(Tag, Global0),
-        global_version = V
-      };
-    _ ->
-      sync_global_snapshot(State0)
-  end.
-
-sync_global_snapshot(#state{
-  global_version = Version0
-} = State0)->
-  Version1 = ecomet_subscription_query:global_snapshot_version(),
-  if
-    is_integer(Version1), Version1 > Version0 ->
-      {Version, Global} = ecomet_subscription_query:global_snapshot_data(),
-      State0#state{
-        global = Global,
-        global_version = Version
-      };
-    is_integer(Version1), Version1 =:= Version0 ->
-      State0;
-    true ->
-      ?LOGWARNING("sync global snapshot get unexpeted version: ~p, actual version: ~p",[Version1, Version0]),
-      State0
-  end.
-
 check_access(is_admin, _RG)->
   true;
 check_access(UG, RG) when is_list(RG)->
@@ -1452,12 +1344,11 @@ notify(
       fields := Fields
     },
     State0 = #state{
-      global = Global,
       queries = Queries0,
       objects = Objects0
     }
 )->
-  QueriesToCheck = ecomet_subscription_query:find(Log, Global),
+  QueriesToCheck = ecomet_subscription_query:find(Log),
   #{
     wait := Wait,
     add := Add
@@ -1490,13 +1381,12 @@ notify(
       fields0 := Fields0
     },
     State0 = #state{
-      global = Global,
       queries = Queries0,
       objects = Objects0
     }
 )->
   Fields = maps:merge(Fields0, Fields1),
-  QueriesToCheck = ecomet_subscription_query:find(Log, Global),
+  QueriesToCheck = ecomet_subscription_query:find(Log),
   #{
     wait := Wait,
     add := Add,

@@ -7,9 +7,6 @@
 
 -define(CALL_TIMEOUT, infinity).
 -define(S_INDEX,ecomet_subscriptions_index).
--define(S_GLOBAL, ecomet_subscriptions_global).
--define(GLOBAL_SNAPSHOT_VERSION, {snapshot, version}).
--define(GLOBAL_SNAPSHOT_DATA, {snapshot, data}).
 
 %%=================================================================
 %%        API
@@ -23,15 +20,7 @@
 %%        Transaction API
 %%=================================================================
 -export([
-  find/2
-]).
-
-%%=================================================================
-%%        Global index sync API
-%%=================================================================
--export([
-  global_snapshot_version/0,
-  global_snapshot_data/0
+  find/1
 ]).
 
 %%=================================================================
@@ -96,129 +85,70 @@ unsubscribe(Client, SubsID)->
   ok.
 
 %%=================================================================
-%%        Global index sync API
-%%=================================================================
-global_snapshot_version()->
-  [{_, Version}] = ets:lookup(?S_GLOBAL, ?GLOBAL_SNAPSHOT_VERSION),
-  Version.
-
-global_snapshot_data()->
-  [{_, Snapshot}] = ets:lookup(?S_GLOBAL, ?GLOBAL_SNAPSHOT_DATA),
-  Snapshot.
-
-%%=================================================================
 %%        Transaction API
 %%=================================================================
-find(
-    #{
-      action := create,
-      db := DB,
-      tags := Tags
-    },
-    Global
-)->
-  case Global of
-    ?EMPTY_SET->
-      [];
-    Global->
-      IndexDBs = index_dbs( DB ),
-      light_search(Global, IndexDBs, Tags)
-  end;
-
-find(
-    #{
-      action := update,
-      db := DB,
-      tags := {TAdd, TOld, TDel}
-    },
-    Global
-)->
-  % Run the search of query subscriptions
-  case Global of
-    ?EMPTY_SET->
-      [];
-    Global->
-      TNewMask = ?SET_OR( TAdd, TOld ),
-      TOldMask = ?SET_OR( TDel, TOld ),
-      TMask = ?SET_OR( TNewMask, TDel ),
-      IndexDBs = index_dbs( DB ),
-      search(Global, IndexDBs, TMask, TNewMask, TOldMask)
+% Return unique candidate query references for a create or update commit in any order.
+% The object worker checks the full query conditions.
+find(Log)->
+  case ets:first(?S_INDEX) of
+    '$end_of_table' -> [];
+    _ -> scan(Log)
   end.
+
+scan(#{action := create, db := DB, tags := Mask})->
+  Match = fun(And, Not)-> bitmap_search(Mask, And, Not) end,
+  scan(Mask, DB, Match);
+scan(#{action := update, db := DB, tags := {TAdd, TOld, TDel}})->
+  TNewMask = ?SET_OR( TAdd, TOld ),
+  TOldMask = ?SET_OR( TDel, TOld ),
+  TMask = ?SET_OR( TNewMask, TDel ),
+  Match = fun(And, Not)-> bitmap_search(TMask, TOldMask, TNewMask, And, Not) end,
+  scan(TMask, DB, Match).
+
+scan(Mask, DB, Match)->
+  maps:keys(leap(gb_sets:to_list(Mask), index_dbs(DB), Match, #{})).
 
 index_dbs(DB)->
   Tags = ecomet_schema:get_db_tags( DB ),
   ordsets:from_list([DB|Tags]).
 
-light_search(Global, IndexDBs, Mask )->
-  case ?SET_AND(Mask,Global) of
-    ?EMPTY_SET ->
-      [];
-    XTags->
-      ?SET_FOLD(
-        fun(Tag, Acc)->
-          case ets:lookup(?S_INDEX,{tag,Tag}) of
-            [{_,Indexes}]->
-              maps:fold(
-                fun(#index{'&' = And,'!' = Not, db = DBs}, Queries, TagAcc)->
-                  case bitmap_search(Mask, And, Not) of
-                    true ->
-                      IsDB = DBs=:='*' orelse (ordsets:intersection( IndexDBs, DBs ) =/= []),
-                      if
-                        IsDB ->
-                          ordsets:union( TagAcc, Queries );
-                        true->
-                          TagAcc
-                      end;
-                    false ->
-                      TagAcc
-                  end
-                end,
-                Acc,
-                Indexes
-              );
-            []->
-              Acc
-          end
-        end,
-        _Acc = [],
-        XTags
-      )
-  end.
+leap([Tag|Rest], IndexDBs, Match, Acc)->
+  % The probe sorts immediately before the row for this tag.
+  case ets:next(?S_INDEX, {tag, Tag, 0}) of
+    '$end_of_table' ->
+      Acc;
+    {tag, Next, 1} when Tag == Next ->
+      leap(Rest, IndexDBs, Match, hit(Next, IndexDBs, Match, Acc));
+    {tag, Next, 1} ->
+      skip(Rest, Next, IndexDBs, Match, Acc)
+  end;
+leap([], _IndexDBs, _Match, Acc)->
+  Acc.
 
-search(Global, IndexDBs, TMask, TNewMask, TOldMask)->
-  case ?SET_AND(TMask,Global) of
-    ?EMPTY_SET ->
-      [];
-    XTags->
-      ?SET_FOLD(
-        fun(Tag, Acc)->
-          case ets:lookup(?S_INDEX,{tag,Tag}) of
-            [{_,Indexes}]->
-              maps:fold(
-                fun(#index{'&' = And,'!' = Not, db = DBs}, Queries, TagAcc)->
-                  case bitmap_search(TMask, TOldMask, TNewMask, And, Not) of
-                    true ->
-                      IsDB = DBs =:= '*' orelse (ordsets:intersection( IndexDBs, DBs ) =/= []),
-                      if
-                        IsDB ->
-                          ordsets:union( TagAcc, Queries );
-                        true ->
-                          TagAcc
-                      end;
-                    false ->
-                      TagAcc
-                  end
-                end,
-                Acc,
-                Indexes
-              );
-            []->
-               Acc
+skip([Tag|Rest], Next, IndexDBs, Match, Acc) when Tag < Next ->
+  skip(Rest, Next, IndexDBs, Match, Acc);
+skip([Tag|Rest], Next, IndexDBs, Match, Acc) when Tag == Next ->
+  leap(Rest, IndexDBs, Match, hit(Next, IndexDBs, Match, Acc));
+skip(Rest, _Next, IndexDBs, Match, Acc)->
+  leap(Rest, IndexDBs, Match, Acc).
+
+hit(Tag, IndexDBs, Match, Acc)->
+  case ets:lookup(?S_INDEX, {tag, Tag, 1}) of
+    [{_, Indexes}]->
+      maps:fold(
+        fun(#index{'&' = And, '!' = Not, db = DBs}, Queries, TagAcc)->
+          case Match(And, Not) andalso
+               (DBs =:= '*' orelse ordsets:intersection(IndexDBs, DBs) =/= []) of
+            true -> maps:merge(TagAcc, Queries);
+            false -> TagAcc
           end
         end,
-        _Acc = [],
-        XTags
-      )
+        Acc,
+        Indexes
+      );
+    []->
+      % The query server removed the row after the probe.
+      Acc
   end.
 
 bitmap_search(Mask, And, Not) ->
@@ -270,22 +200,9 @@ init([]) ->
   ets:new(?S_INDEX,[
     named_table,
     protected,
-    set,
+    ordered_set,
     {read_concurrency, true},
-    {write_concurrency,true}
-  ]),
-
-  ets:new(?S_GLOBAL,[
-    named_table,
-    protected,
-    set,
-    {read_concurrency, true},
-    {write_concurrency,true}
-  ]),
-
-  ets:insert(?S_GLOBAL, [
-    {?GLOBAL_SNAPSHOT_VERSION, 0},
-    {?GLOBAL_SNAPSHOT_DATA, {0,?EMPTY_SET}}
+    {write_concurrency, auto}
   ]),
 
   {ok, #state{
@@ -706,86 +623,40 @@ compile_index([{[Tag|_]=And,Not}|Rest], DBs)->
 compile_index([], _DBs)->
   [].
 
-build_index([#index{tag = Tag}=Index|Rest], ID)->
-  case ets:lookup(?S_INDEX,{tag,Tag}) of
-    [{_,Indexes}]->
-      case Indexes of
-        #{Index := Subscribers} ->
-          ets:insert(?S_INDEX,{ {tag,Tag}, Indexes#{ Index => ordsets:add_element(ID,Subscribers) }});
-        _->
-          ets:insert(?S_INDEX,{ {tag,Tag}, Indexes#{ Index => [ID] }})
-      end;
+build_index([#index{tag = Tag}=Index|Rest], Ref)->
+  Key = {tag, Tag, 1},
+  case ets:lookup(?S_INDEX, Key) of
+    [{_, Indexes}]->
+      Subscribers = maps:get(Index, Indexes, #{}),
+      ets:insert(?S_INDEX, {Key, Indexes#{ Index => Subscribers#{ Ref => true } }});
     []->
-      ets:insert(?S_INDEX,{ {tag,Tag}, #{ Index => [ID] }}),
-      global_set(Tag)
+      ets:insert(?S_INDEX, {Key, #{ Index => #{ Ref => true } }})
   end,
-  build_index(Rest, ID);
-build_index([], _ID)->
+  build_index(Rest, Ref);
+build_index([], _Ref)->
   ok.
 
-destroy_index([#index{tag = Tag}=Index|Rest], ID )->
-  case ets:lookup(?S_INDEX,{tag,Tag}) of
-    [{_,Indexes}]->
-      case Indexes of
-        #{Index := Subscribers}->
-          case ordsets:del_element( ID, Subscribers ) of
-            [] ->
-              Indexes1 = maps:remove(Index, Indexes),
-              case maps:size( Indexes1 ) of
-                0 ->
-                  ets:delete(?S_INDEX,{tag,Tag}),
-                  global_reset( Tag );
-                _->
-                  ets:insert(?S_INDEX, { {tag,Tag}, Indexes1 })
-              end;
-            Subscribers1->
-              ets:insert(?S_INDEX, { {tag,Tag}, Indexes#{ Index => Subscribers1 } })
-          end;
-        _->
-          case maps:size(Indexes) of
-            0->
-              ets:delete(?S_INDEX,{tag,Tag}),
-              global_reset( Tag );
-            _->
-              ignore
-          end
+destroy_index([#index{tag = Tag}=Index|Rest], Ref)->
+  Key = {tag, Tag, 1},
+  case ets:lookup(?S_INDEX, Key) of
+    [{_, #{Index := Subscribers} = Indexes}]->
+      Remaining = maps:remove(Ref, Subscribers),
+      if
+        map_size(Remaining) > 0 ->
+          ets:insert(?S_INDEX, {Key, Indexes#{ Index => Remaining }});
+        map_size(Indexes) =:= 1 ->
+          ets:delete(?S_INDEX, Key);
+        true ->
+          ets:insert(?S_INDEX, {Key, maps:remove(Index, Indexes)})
       end;
-    []->
-      global_reset(Tag)
+    [{_, Indexes}] when map_size(Indexes) =:= 0 ->
+      ets:delete(?S_INDEX, Key);
+    _->
+      ok
   end,
-  destroy_index(Rest, ID);
-destroy_index([], _ID)->
+  destroy_index(Rest, Ref);
+destroy_index([], _Ref)->
   ok.
-
-global_set(Tag)->
-  {Version0, Global0} = global_snapshot_data(),
-  case gb_sets:is_member(Tag, Global0) of
-    true ->
-      ok;
-    false ->
-      Global = ?SET_ADD(Tag, Global0),
-      Version = Version0 + 1,
-      ets:insert(?S_GLOBAL, [
-        {?GLOBAL_SNAPSHOT_VERSION, Version},
-        {?GLOBAL_SNAPSHOT_DATA, {Version,Global}}
-      ]),
-      ecomet_subscription_object:global_set(Tag, Version)
-  end.
-
-global_reset(Tag)->
-  {Version0, Global0} = global_snapshot_data(),
-  case gb_sets:is_member(Tag, Global0) of
-    false ->
-      ok;
-    true ->
-      Global = ?SET_DEL(Tag, Global0),
-      Version = Version0 + 1,
-      ets:insert(?S_GLOBAL, [
-        {?GLOBAL_SNAPSHOT_VERSION, Version},
-        {?GLOBAL_SNAPSHOT_DATA, {Version,Global}}
-      ]),
-      ecomet_subscription_object:global_reset(Tag, Version)
-  end.
 
 %---------------------------------------------------------
 % Utilities

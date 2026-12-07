@@ -37,7 +37,6 @@
   query_stateless_test/1,
   query_no_feedback_test/1,
   query_update_rights_test/1,
-  query_global_sync_gap_test/1,
   query_wait_test/1,
   verify_object_update_test/1,
   verify_object_delete_test/1,
@@ -49,9 +48,7 @@
 -record(state, {
   objects,
   clients,
-  queries,
-  global,
-  global_version = 0
+  queries
 }).
 
 -record(object,{
@@ -143,7 +140,6 @@ groups()->
         query_stateless_test,
         query_no_feedback_test,
         query_update_rights_test,
-        query_global_sync_gap_test,
         query_wait_test
       ]
     },
@@ -293,8 +289,7 @@ not_exists_test(_Config)->
   State0 = #state{
     objects = #{},
     clients = #{},
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   },
 
   AllWorkers = [whereis(?NAME(N)) || N <-ecomet_subscription_pool:get_workers()],
@@ -391,8 +386,7 @@ object_subscribe_test(Config) ->
   #state{
     objects = W1_S1_Objects,
     clients = W1_S1_Clients,
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = W1_State1,
 
   ?assertEqual(
@@ -475,8 +469,7 @@ object_subscribe_test(Config) ->
   #state{
     objects = W1_S2_Objects,
     clients = W1_S2_Clients,
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = W1_State2,
 
   ?assertEqual(
@@ -574,8 +567,7 @@ object_subscribe_test(Config) ->
   #state{
     objects = W1_S3_Objects,
     clients = W1_S3_Clients,
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = W1_State3,
 
   ?assertEqual(
@@ -673,8 +665,7 @@ object_subscribe_test(Config) ->
   #state{
     objects = W1_S4_Objects,
     clients = W1_S4_Clients,
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = W1_State4,
 
   ?assertEqual(
@@ -724,8 +715,7 @@ object_subscribe_test(Config) ->
   #state{
     objects = W1_S5_Objects,
     clients = W1_S5_Clients,
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = W1_State5,
 
   ?assertEqual(
@@ -800,8 +790,7 @@ object_subscribe_test(Config) ->
   #state{
     objects = W1_S6_Objects,
     clients = W1_S6_Clients,
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = W1_State6,
 
   ?assertEqual(
@@ -859,8 +848,7 @@ object_subscribe_test(Config) ->
     #state{
       objects = #{},
       clients = #{},
-      queries = #{},
-      global = ?EMPTY_SET
+      queries = #{}
     },
     sys:get_state(W1)
   ),
@@ -1176,8 +1164,7 @@ object_delete_test(Config)->
   #state{
     objects = W_S1_Objects,
     clients = W_S1_Clients,
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = W_State1,
 
   ?assertEqual(
@@ -1238,8 +1225,7 @@ object_delete_test(Config)->
     #state{
       objects = #{},
       clients = #{},
-      queries = #{},
-      global = ?EMPTY_SET
+      queries = #{}
     },
     W_State2
   ),
@@ -1329,8 +1315,7 @@ object_update_rights_test(Config)->
   #state{
     objects = W_S1_Objects,
     clients = _W_S1_Clients,
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = W_State1,
 
   ?assertEqual(
@@ -1387,8 +1372,7 @@ object_update_rights_test(Config)->
   #state{
     objects = W_S2_Objects,
     clients = _W_S2_Clients,
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = W_State2,
 
   ?assertEqual(
@@ -1448,8 +1432,7 @@ object_update_rights_test(Config)->
   #state{
     objects = W_S3_Objects,
     clients = _W_S3_Clients,
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = W_State3,
 
   ?assertEqual(
@@ -1590,7 +1573,6 @@ query_subscribe_test(Config)->
     from_client(Client2, 1000)
   ),
 
-  #state{global = S1_Global} = sys:get_state(W1),
   [Q1_ref] = ecomet_subscription_query:find(
     #{
       action => create,
@@ -1600,8 +1582,7 @@ query_subscribe_test(Config)->
         {<<"f1">>,<<"f1 value">>,simple},
         {<<"f3">>,12,simple}
       ])
-    },
-    S1_Global
+    }
   ),
 
   [Q2_ref] = ecomet_subscription_query:find(
@@ -1613,8 +1594,7 @@ query_subscribe_test(Config)->
         {<<"f1">>,<<"f1 value">>,simple},
         {<<"f3">>,23,simple}
       ])
-    },
-    S1_Global
+    }
   ),
 
   [ begin
@@ -1623,8 +1603,7 @@ query_subscribe_test(Config)->
       S = sys:get_state(W),
       ?LOGDEBUG("worker ~p State1 ~p",[N,S]),
       #state{
-        queries = Queries,
-        global = S1_Global
+        queries = Queries
       } = S,
 
       #{
@@ -1698,8 +1677,7 @@ query_subscribe_test(Config)->
   #state{
     objects = W1_S1_Objects,
     clients = W1_S1_Clients,
-    queries = _W1_S1_Queries,
-    global = _W1_S1_Global
+    queries = _W1_S1_Queries
   } = W1_State1,
 
   ?assertEqual(
@@ -1730,8 +1708,7 @@ query_subscribe_test(Config)->
   #state{
     objects = W2_S1_Objects,
     clients = W2_S1_Clients,
-    queries = _W2_S1_Queries,
-    global = _W2_S1_Global
+    queries = _W2_S1_Queries
   } = W2_State1,
 
   ?assertEqual(
@@ -1791,8 +1768,7 @@ query_subscribe_test(Config)->
   #state{
     objects = W3_S3_Objects,
     clients = _W3_S2_Clients,
-    queries = W3_S2_Queries,
-    global = _W3_S2_Global
+    queries = W3_S2_Queries
   } = W3_State2,
 
   ?assertEqual(
@@ -1840,8 +1816,7 @@ query_subscribe_test(Config)->
   #state{
     objects = W1_S4_Objects,
     clients = _W1_S4_Clients,
-    queries = W1_S4_Queries,
-    global = _W1_S4_Global
+    queries = W1_S4_Queries
   } = W1_State4,
 
   ?assertEqual(
@@ -1879,8 +1854,7 @@ query_subscribe_test(Config)->
   #state{
     objects = W1_S5_Objects,
     clients = _W1_S5_Clients,
-    queries = W1_S5_Queries,
-    global = _W1_S5_Global
+    queries = W1_S5_Queries
   } = W1_State5,
 
   ?assertEqual(
@@ -1928,8 +1902,7 @@ query_subscribe_test(Config)->
   #state{
     objects = W1_S6_Objects,
     clients = _W1_S6_Clients,
-    queries = W1_S6_Queries,
-    global = _W1_S6_Global
+    queries = W1_S6_Queries
   } = W1_State6,
 
   ?assertEqual(
@@ -1950,16 +1923,13 @@ query_subscribe_test(Config)->
   ecomet_query:unsubscribe(Client1, id1),
   timer:sleep(100),
 
-  #state{global = S7_Global} = sys:get_state(W1),
-
   [ begin
       ?LOGDEBUG("check state7 worker ~p",[N]),
       W = whereis(?NAME(N)),
       S = sys:get_state(W),
       ?LOGDEBUG("worker ~p State7 ~p",[N,S]),
       #state{
-        queries = Queries,
-        global = S7_Global
+        queries = Queries
       } = S,
 
       ?assertEqual(
@@ -1982,8 +1952,7 @@ query_subscribe_test(Config)->
       #state{
         objects = #{},
         clients = #{},
-        queries = #{},
-        global = ?EMPTY_SET
+        queries = #{}
       } = S
 
     end || N <-ecomet_subscription_pool:get_workers() ],
@@ -2685,8 +2654,7 @@ query_same_test(Config)->
   #state{
     objects = W1_S1_Objects,
     clients = _W1_S1_Clients,
-    queries = W1_S1_Queries,
-    global = _W1_S1_Global
+    queries = W1_S1_Queries
   } = W1_State1,
 
   [Q1_ref] = maps:keys(W1_S1_Queries),
@@ -2771,8 +2739,7 @@ query_same_test(Config)->
   #state{
     objects = W1_S2_Objects,
     clients = _W1_S2_Clients,
-    queries = W1_S2_Queries,
-    global = _W1_S2_Global
+    queries = W1_S2_Queries
   } = W1_State2,
 
   ?assertEqual(
@@ -2806,8 +2773,7 @@ query_same_test(Config)->
   #state{
     objects = W1_S3_Objects,
     clients = _W1_S3_Clients,
-    queries = W1_S3_Queries,
-    global = _W1_S3_Global
+    queries = W1_S3_Queries
   } = W1_State3,
 
   #{
@@ -2840,8 +2806,7 @@ query_same_test(Config)->
   #state{
     objects = #{},
     clients = #{},
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = sys:get_state(W1),
 
   ok.
@@ -2934,8 +2899,7 @@ query_light_update_test(Config)->
   #state{
     objects = W1_S1_Objects,
     clients = _W1_S1_Clients,
-    queries = W1_S1_Queries,
-    global = _W1_S1_Global
+    queries = W1_S1_Queries
   } = W1_State1,
 
   [Q1_ref] = maps:keys(W1_S1_Queries),
@@ -2991,8 +2955,7 @@ query_light_update_test(Config)->
   #state{
     objects = W1_S2_Objects,
     clients = _W1_S2_Clients,
-    queries = _W1_S2_Queries,
-    global = _W1_S2_Global
+    queries = _W1_S2_Queries
   } = W1_State2,
 
   ?assertEqual(
@@ -3051,8 +3014,7 @@ query_light_update_test(Config)->
   #state{
     objects = W1_S3_Objects,
     clients = _W1_S3_Clients,
-    queries = _W1_S3_Queries,
-    global = _W1_S3_Global
+    queries = _W1_S3_Queries
   } = W1_State3,
 
   ?assertEqual(
@@ -3086,8 +3048,7 @@ query_light_update_test(Config)->
   #state{
     objects = #{},
     clients = #{},
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = sys:get_state(W1),
   ok.
 
@@ -3175,8 +3136,7 @@ query_stateless_test(Config)->
   #state{
     objects = W1_S1_Objects,
     clients = _W1_S1_Clients,
-    queries = W1_S1_Queries,
-    global = _W1_S1_Global
+    queries = W1_S1_Queries
   } = W1_State1,
 
   [Q1_ref] = maps:keys(W1_S1_Queries),
@@ -3218,8 +3178,7 @@ query_stateless_test(Config)->
   #state{
     objects = #{},
     clients = #{},
-    queries = #{},
-    global = ?EMPTY_SET
+    queries = #{}
   } = sys:get_state(W1),
   ok.
 
@@ -3315,8 +3274,7 @@ query_no_feedback_test(Config)->
   #state{
     objects = _W1_S1_Objects,
     clients = _W1_S1_Clients,
-    queries = W1_S1_Queries,
-    global = _W1_S1_Global
+    queries = W1_S1_Queries
   } = W1_State1,
 
   [Q1_ref] = maps:keys(W1_S1_Queries),
@@ -3654,7 +3612,7 @@ query_wait_test(Config)->
   timer:sleep(100),
 
   meck:new(ecomet_subscription_query, [passthrough]),
-  meck:expect(ecomet_subscription_query, find, fun(_Log, _Global)->[make_ref()] end),
+  meck:expect(ecomet_subscription_query, find, fun(_Log)->[make_ref()] end),
 
   O1 = ?OID(ecomet:create_object(#{
     <<".name">> => <<"object1">>,
@@ -3675,8 +3633,7 @@ query_wait_test(Config)->
   #state{
     objects = W1_S1_Objects,
     clients = W1_S1_Clients,
-    queries = W1_S1_Queries,
-    global = W1_S1_Global
+    queries = W1_S1_Queries
   } = W1_State1,
 
   [Q1_ref] = maps:keys(W1_S1_Queries),
@@ -3698,11 +3655,6 @@ query_wait_test(Config)->
       }
     },
     W1_S1_Queries
-  ),
-
-  ?assertEqual(
-    ?EMPTY_SET,
-    W1_S1_Global
   ),
 
   Deps = [<<"f1">>,<<"f2">>],
@@ -3752,18 +3704,12 @@ query_wait_test(Config)->
   #state{
     objects = W1_S2_Objects,
     clients = W1_S2_Clients,
-    queries = W1_S2_Queries,
-    global = W1_S2_Global
+    queries = W1_S2_Queries
   } = W1_State2,
 
   ?assertEqual(
     W1_S1_Clients,
     W1_S2_Clients
-  ),
-
-  ?assertEqual(
-    W1_S1_Global,
-    W1_S2_Global
   ),
 
   ?assertEqual(
@@ -3825,8 +3771,7 @@ query_wait_test(Config)->
   #state{
     objects = W2_S3_Objects,
     clients = W2_S3_Clients,
-    queries = W2_S3_Queries,
-    global = W2_S3_Global
+    queries = W2_S3_Queries
   } = W2_State3,
 
   [Q2_ref] = maps:keys(maps:remove(Q1_ref,W2_S3_Queries)),
@@ -3871,8 +3816,7 @@ query_wait_test(Config)->
   #state{
     objects = W2_S4_Objects,
     clients = W2_S4_Clients,
-    queries = W2_S4_Queries,
-    global = W2_S4_Global
+    queries = W2_S4_Queries
   } = W2_State4,
 
   ?assertEqual(
@@ -3883,11 +3827,6 @@ query_wait_test(Config)->
   ?assertEqual(
     W2_S3_Clients,
     W2_S4_Clients
-  ),
-
-  ?assertEqual(
-    W2_S3_Global,
-    W2_S4_Global
   ),
 
   ?assertEqual(
@@ -3914,103 +3853,6 @@ query_wait_test(Config)->
   exit(Client1, stop),
   timer:sleep(100),
   ok.
-
-query_global_sync_gap_test(_Config)->
-  ecomet:dirty_login(<<"system">>),
-
-  Unique = integer_to_binary(erlang:unique_integer([positive, monotonic])),
-  Tag = {<<"f1">>, Unique, simple},
-  SubsID = {id_gap_sync, make_ref()},
-  Client = spawn(fun()-> timer:sleep(infinity) end),
-
-  {Version0, Global0} = ecomet_subscription_query:global_snapshot_data(),
-
-  ok = ecomet_subscription_query:subscribe(#subscribe{
-    id = SubsID,
-    client = Client,
-    dbs = [root],
-    read = fun maps:with/2,
-    deps = [<<"f1">>],
-    conditions = {<<"f1">>,'=',Unique},
-    params = #{
-      stateless => true,
-      no_feedback => false
-    }
-  }),
-
-  {Version1, Global1} = ecomet_subscription_query:global_snapshot_data(),
-  ?assertEqual(true, Version1 >= (Version0 + 1)),
-  ?assertEqual(true, gb_sets:is_member(Tag, Global1)),
-  ?assertEqual(
-    gb_sets:to_list(?SET_ADD(Tag, Global0)),
-    gb_sets:to_list(Global1)
-  ),
-
-  Worker = whereis(?NAME(0)),
-  #state{
-    global = WorkerGlobal1,
-    global_version = WorkerVersion1
-  } = wait_worker_version(Worker, Version1, 2000),
-  ?assertEqual(Version1, WorkerVersion1),
-  ?assertEqual(
-    gb_sets:to_list(Global1),
-    gb_sets:to_list(WorkerGlobal1)
-  ),
-
-  % stale version is ignored
-  StaleTag = {<<"stale_tag">>,Unique,simple},
-  gen_server:cast(Worker, {global_set, StaleTag, Version1}),
-  timer:sleep(100),
-
-  #state{
-    global = WorkerGlobal2,
-    global_version = WorkerVersion2
-  } = sys:get_state(Worker),
-  ?assertEqual(Version1, WorkerVersion2),
-  ?assertEqual(false, gb_sets:is_member(StaleTag, WorkerGlobal2)),
-  ?assertEqual(
-    gb_sets:to_list(Global1),
-    gb_sets:to_list(WorkerGlobal2)
-  ),
-
-  % version gap is handled via snapshot sync path
-  GapTag = {<<"gap_tag">>,Unique,simple},
-  GapVersion = Version1 + 50,
-  gen_server:cast(Worker, {global_set, GapTag, GapVersion}),
-  timer:sleep(200),
-
-  #state{
-    global = WorkerGlobal3,
-    global_version = WorkerVersion3
-  } = sys:get_state(Worker),
-  ?assertEqual(Version1, WorkerVersion3),
-  ?assertEqual(false, gb_sets:is_member(GapTag, WorkerGlobal3)),
-  ?assertEqual(
-    gb_sets:to_list(Global1),
-    gb_sets:to_list(WorkerGlobal3)
-  ),
-
-  ok = ecomet_subscription_query:unsubscribe(Client, SubsID),
-  {Version2, Global2} = wait_global_snapshot(Global0, Version1 + 1, 3000),
-  ?assertEqual(true, Version2 >= (Version1 + 1)),
-  ?assertEqual(
-    gb_sets:to_list(Global0),
-    gb_sets:to_list(Global2)
-  ),
-
-  #state{
-    global = WorkerGlobal5,
-    global_version = WorkerVersion5
-  } = wait_worker_global(Worker, Global0, 3000),
-  ?assertEqual(true, WorkerVersion5 >= Version1),
-  ?assertEqual(
-    gb_sets:to_list(Global0),
-    gb_sets:to_list(WorkerGlobal5)
-  ),
-
-  exit(Client, shutdown),
-  ok.
-
 
 %%-------------client loop--------------------
 start_client(User)->
@@ -4046,46 +3888,6 @@ client_run(Client, Fun)->
   receive
     {Client, result, Result} -> Result
   end.
-
-wait_worker_version(Worker, ExpectedVersion, Timeout) when Timeout > 0->
-  State = #state{
-    global_version = Version
-  } = sys:get_state(Worker),
-  case Version >= ExpectedVersion of
-    true ->
-      State;
-    false ->
-      timer:sleep(50),
-      wait_worker_version(Worker, ExpectedVersion, Timeout - 50)
-  end;
-wait_worker_version(Worker, _ExpectedVersion, _Timeout)->
-  sys:get_state(Worker).
-
-wait_worker_global(Worker, ExpectedGlobal, Timeout) when Timeout > 0->
-  State = #state{
-    global = Global
-  } = sys:get_state(Worker),
-  case gb_sets:to_list(Global) =:= gb_sets:to_list(ExpectedGlobal) of
-    true ->
-      State;
-    false ->
-      timer:sleep(50),
-      wait_worker_global(Worker, ExpectedGlobal, Timeout - 50)
-  end;
-wait_worker_global(Worker, _ExpectedGlobal, _Timeout)->
-  sys:get_state(Worker).
-
-wait_global_snapshot(ExpectedGlobal, MinVersion, Timeout) when Timeout > 0->
-  Snapshot = {Version, Global} = ecomet_subscription_query:global_snapshot_data(),
-  case (Version >= MinVersion) andalso (gb_sets:to_list(Global) =:= gb_sets:to_list(ExpectedGlobal)) of
-    true ->
-      Snapshot;
-    false ->
-      timer:sleep(50),
-      wait_global_snapshot(ExpectedGlobal, MinVersion, Timeout - 50)
-  end;
-wait_global_snapshot(_ExpectedGlobal, _MinVersion, _Timeout)->
-  ecomet_subscription_query:global_snapshot_data().
 
 verify_object_update_test(Config)->
   P1 = ?GET(p1,Config),

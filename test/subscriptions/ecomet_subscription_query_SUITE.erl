@@ -29,7 +29,6 @@
   db
 }).
 
--define(NAME(N),list_to_atom("ecomet_subscription_object_"++integer_to_list(N))).
 -define(S_INDEX,ecomet_subscriptions_index).
 -define(key(S),#query_id{
   dbs = S#subscribe.dbs,
@@ -420,6 +419,13 @@ index_test(_Config) ->
   ?assertEqual(EmptyQueryState, sys:get_state(QueryServer)),
   ?assertEqual([], ets:tab2list(?S_INDEX)),
 
+  assert_find_refs(#{
+    action => update,
+    db => root,
+    tags => {?EMPTY_SET, ?EMPTY_SET, ?EMPTY_SET}
+  }, []),
+  ?assertEqual(false, meck:called(ecomet_schema, get_db_tags, [root])),
+
   Client = spawn(fun()-> timer:sleep(infinity) end),
   Read = fun maps:with/2,
 
@@ -530,8 +536,7 @@ index_test(_Config) ->
     [Tag || {Field, _, _} = Tag <- AllComplexTags, Field =:= <<"complex_direct">>]
   ),
 
-  Global1 = indexes_global([SimpleIndex, MediumIndex, ComplexIndex]),
-  assert_workers_global(Global1),
+  assert_index_keys([SimpleIndex, MediumIndex, ComplexIndex]),
 
   SimpleMask = (hd(SimpleIndex))#index.'&',
   MediumMask = (hd(MediumIndex))#index.'&',
@@ -545,7 +550,6 @@ index_test(_Config) ->
       db => root,
       tags => SimpleMask
     },
-    Global1,
     [SimpleRef]
   ),
   assert_find_refs(
@@ -554,7 +558,6 @@ index_test(_Config) ->
       db => root,
       tags => MediumMask
     },
-    Global1,
     [MediumRef]
   ),
   assert_find_refs(
@@ -563,7 +566,6 @@ index_test(_Config) ->
       db => root,
       tags => remove_one_tag(MediumMask)
     },
-    Global1,
     []
   ),
   assert_find_refs(
@@ -572,7 +574,6 @@ index_test(_Config) ->
       db => root,
       tags => ComplexMask
     },
-    Global1,
     [ComplexRef]
   ),
   assert_find_refs(
@@ -581,7 +582,6 @@ index_test(_Config) ->
       db => root,
       tags => ?SET_OR(ComplexMask, ComplexNot)
     },
-    Global1,
     []
   ),
   assert_find_refs(
@@ -590,7 +590,6 @@ index_test(_Config) ->
       db => other_db,
       tags => SimpleMask
     },
-    Global1,
     []
   ),
 
@@ -600,7 +599,6 @@ index_test(_Config) ->
       db => root,
       tags => {?EMPTY_SET, MediumMask, ?EMPTY_SET}
     },
-    Global1,
     [MediumRef]
   ),
   assert_find_refs(
@@ -609,7 +607,6 @@ index_test(_Config) ->
       db => root,
       tags => {?EMPTY_SET, ?SET_OR(ComplexMask, ComplexNot), ?EMPTY_SET}
     },
-    Global1,
     []
   ),
   assert_find_refs(
@@ -618,7 +615,6 @@ index_test(_Config) ->
       db => root,
       tags => {?EMPTY_SET, ComplexMask, ComplexNot}
     },
-    Global1,
     [ComplexRef]
   ),
 
@@ -646,8 +642,7 @@ index_test(_Config) ->
     Clients2
   ),
 
-  Global2 = indexes_global([SimpleIndex, MediumIndex]),
-  assert_workers_global(Global2),
+  assert_index_keys([SimpleIndex, MediumIndex]),
 
   ecomet_subscription_query:unsubscribe(Client, medium_id),
   timer:sleep(100),
@@ -672,8 +667,31 @@ index_test(_Config) ->
     Clients3
   ),
 
-  Global3 = indexes_global([SimpleIndex]),
-  assert_workers_global(Global3),
+  assert_index_keys([SimpleIndex]),
+
+  SharedSubscribe = SimpleSubscribe#subscribe{
+    id = shared_id,
+    conditions = {'OR', [SimpleSubscribe#subscribe.conditions, {<<"x">>,'=',1}]}
+  },
+  ok = ecomet_subscription_query:subscribe(SharedSubscribe),
+  #state{key2ref = Key2Ref4} = sys:get_state(QueryServer),
+  SharedRef = maps:get(?key(SharedSubscribe), Key2Ref4),
+  assert_indexes_present(SimpleIndex, SharedRef),
+
+  % Ordered index keys and mask tags compare integer and float values by magnitude.
+  NumericTag = {<<"x">>,1.0,simple},
+  CreateLog = #{action => create, db => root, tags => ?NEW_SET([NumericTag])},
+  assert_find_refs(CreateLog, [SharedRef]),
+
+  % Both branches match the shared query across gaps in the mask.
+  ExtraTags = ?NEW_SET([{<<"a">>,0,simple}, {<<"t">>,0,simple}, NumericTag, {<<"z">>,0,simple}]),
+  BothLog = CreateLog#{ tags => ?SET_OR(SimpleMask, ExtraTags) },
+  assert_find_refs(BothLog, [SimpleRef, SharedRef]),
+
+  ok = ecomet_subscription_query:unsubscribe(Client, shared_id),
+  sys:get_state(QueryServer),
+  assert_index_keys([SimpleIndex]),
+  assert_find_refs(BothLog, [SimpleRef]),
 
   ecomet_subscription_query:unsubscribe(Client, simple_id),
   timer:sleep(100),
@@ -681,7 +699,6 @@ index_test(_Config) ->
   ?assertEqual(EmptyQueryState, sys:get_state(QueryServer)),
   assert_indexes_absent(SimpleIndex),
   ?assertEqual([], ets:tab2list(?S_INDEX)),
-  assert_workers_global(?EMPTY_SET),
 
   exit(Client, shutdown),
 
@@ -740,10 +757,10 @@ assert_query_index(Queries, Ref, ExpectedIndex)->
 assert_indexes_present(Indexes, Ref)->
   lists:foreach(
     fun(#index{tag = Tag} = Index)->
-      [{_, TagIndexes}] = ets:lookup(?S_INDEX, {tag, Tag}),
+      [{_, TagIndexes}] = ets:lookup(?S_INDEX, {tag, Tag, 1}),
       ?assertEqual(true, maps:is_key(Index, TagIndexes)),
       Subscribers = maps:get(Index, TagIndexes),
-      ?assertEqual(true, ordsets:is_element(Ref, Subscribers))
+      ?assertEqual(true, maps:is_key(Ref, Subscribers))
     end,
     Indexes
   ).
@@ -751,29 +768,17 @@ assert_indexes_present(Indexes, Ref)->
 assert_indexes_absent(Indexes)->
   lists:foreach(
     fun(#index{tag = Tag})->
-      ?assertEqual([], ets:lookup(?S_INDEX, {tag, Tag}))
+      ?assertEqual([], ets:lookup(?S_INDEX, {tag, Tag, 1}))
     end,
     Indexes
   ).
 
-indexes_global(IndexGroups)->
-  ?NEW_SET([Tag || #index{tag = Tag} <- lists:append(IndexGroups)]).
+assert_index_keys(IndexGroups)->
+  Keys = [{tag, Tag, 1} || #index{tag = Tag} <- lists:append(IndexGroups)],
+  ?assertEqual(lists:usort(Keys), lists:sort([Key || {Key, _} <- ets:tab2list(?S_INDEX)])).
 
-assert_workers_global(Global)->
-  lists:foreach(
-    fun(N)->
-      Worker = whereis(?NAME(N)),
-      {state, _, _, _, WorkerGlobal, _WorkerVersion} = sys:get_state(Worker),
-      ?assertEqual(gb_sets:to_list(Global), gb_sets:to_list(WorkerGlobal))
-    end,
-    ecomet_subscription_pool:get_workers()
-  ).
-
-assert_find_refs(Log, Global, ExpectedRefs)->
-  ?assertEqual(
-    ordsets:from_list(ExpectedRefs),
-    ordsets:from_list(ecomet_subscription_query:find(Log, Global))
-  ).
+assert_find_refs(Log, ExpectedRefs)->
+  ?assertEqual(lists:sort(ExpectedRefs), lists:sort(ecomet_subscription_query:find(Log))).
 
 remove_one_tag(Set)->
   [_Tag|Rest] = gb_sets:to_list(Set),
