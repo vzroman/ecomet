@@ -1941,8 +1941,8 @@ queries_notify(_Queries, _Log, _State)->
 
 
 check_queries(OID, Fields, Queries, QueriesToCheck)->
-  lists:foldl(
-    fun(Ref, Acc = #{wait := WaitAcc, add := AddAcc, del := DelAcc})->
+  maps:fold(
+    fun(Ref, _, Acc = #{wait := WaitAcc, add := AddAcc, del := DelAcc})->
       case Queries of
         #{ Ref := Query0 = #query{ conditions = Conditions, set = Set0} }->
           case {ecomet_resultset:direct(Conditions, Fields), ecomet_resultset:contains(OID, Set0)} of

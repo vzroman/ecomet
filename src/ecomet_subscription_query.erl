@@ -124,7 +124,7 @@ find(
 )->
   case Global of
     ?EMPTY_SET->
-      [];
+      #{};
     Global->
       IndexDBs = index_dbs( DB ),
       light_search(Global, IndexDBs, Tags)
@@ -141,7 +141,7 @@ find(
   % Run the search of query subscriptions
   case Global of
     ?EMPTY_SET->
-      [];
+      #{};
     Global->
       TNewMask = ?SET_OR( TAdd, TOld ),
       TOldMask = ?SET_OR( TDel, TOld ),
@@ -157,7 +157,7 @@ index_dbs(DB)->
 light_search(Global, IndexDBs, Mask )->
   case ?SET_AND(Mask,Global) of
     ?EMPTY_SET ->
-      [];
+      #{};
     XTags->
       ?SET_FOLD(
         fun(Tag, Acc)->
@@ -170,7 +170,7 @@ light_search(Global, IndexDBs, Mask )->
                       IsDB = DBs=:='*' orelse (ordsets:intersection( IndexDBs, DBs ) =/= []),
                       if
                         IsDB ->
-                          ordsets:union( TagAcc, Queries );
+                          maps:merge(TagAcc, Queries);
                         true->
                           TagAcc
                       end;
@@ -185,7 +185,7 @@ light_search(Global, IndexDBs, Mask )->
               Acc
           end
         end,
-        _Acc = [],
+        _Acc = #{},
         XTags
       )
   end.
@@ -193,7 +193,7 @@ light_search(Global, IndexDBs, Mask )->
 search(Global, IndexDBs, TMask, TNewMask, TOldMask)->
   case ?SET_AND(TMask,Global) of
     ?EMPTY_SET ->
-      [];
+      #{};
     XTags->
       ?SET_FOLD(
         fun(Tag, Acc)->
@@ -206,7 +206,7 @@ search(Global, IndexDBs, TMask, TNewMask, TOldMask)->
                       IsDB = DBs =:= '*' orelse (ordsets:intersection( IndexDBs, DBs ) =/= []),
                       if
                         IsDB ->
-                          ordsets:union( TagAcc, Queries );
+                          maps:merge( TagAcc, Queries );
                         true ->
                           TagAcc
                       end;
@@ -221,7 +221,7 @@ search(Global, IndexDBs, TMask, TNewMask, TOldMask)->
                Acc
           end
         end,
-        _Acc = [],
+        _Acc = #{},
         XTags
       )
   end.
@@ -1007,11 +1007,12 @@ update_tag_index(Tag, Adds, Removes)->
       fun({Index, ID}, Acc)->
         case Acc of
           #{Index := Subscribers}->
-            case ordsets:del_element( ID, Subscribers ) of
-              [] ->
+            RestSubscribers = maps:remove( ID, Subscribers ),
+            if
+              map_size(RestSubscribers) =:= 0 ->
                 maps:remove(Index, Acc);
-              Subscribers1->
-                Acc#{ Index => Subscribers1 }
+              true ->
+                Acc#{ Index => RestSubscribers }
             end;
           _->
             Acc
@@ -1024,8 +1025,8 @@ update_tag_index(Tag, Adds, Removes)->
   Indexes =
     lists:foldl(
       fun({Index, ID}, Acc)->
-        Subscribers = maps:get(Index, Acc, []),
-        Acc#{ Index => ordsets:add_element(ID, Subscribers) }
+        Subscribers = maps:get(Index, Acc, #{}),
+        Acc#{ Index => Subscribers#{ID => true}}
       end,
       Indexes1,
       Adds
