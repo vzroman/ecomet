@@ -1478,13 +1478,13 @@ notify_update(
     },
     State0 = #state{
       objects = Objects0,
-      queries = Queries,
       clients = Clients
     }
 )->
   Object0 = #object{
     fields = Fields0,
-    clients = ObjectClients0
+    clients = ObjectClients0,
+    queries = Queries
   }= maps:get(OID, Objects0),
 
 
