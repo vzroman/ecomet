@@ -217,55 +217,37 @@ subscribe(ID,DBs,Fields,Conditions,InParams)->
     client => self()
   },InParams),
 
-  {Deps, Read} = compile_subscribe_read(Fields,Formatter),
-
-  init_subscription(#subscribe{
-    id = ID,
-    client = Client,
-    dbs = DBs,
-    read = Read,
-    deps = Deps,
-    conditions = Conditions,
-    params = Params
-  }).
-
-init_subscription(Subscribe = #subscribe{
-  client = Client,
-  conditions = {<<".oid">>,'=',OID}
-})->
-  %-----------Object subscription------------------------------
   case ecomet_user:get_user_rights( Client ) of
     {ok, _UG} ->
-      ecomet_subscription_object:subscribe(Subscribe#subscribe{
-        conditions = OID
+      {Deps, Read} = compile_subscribe_read(Fields,Formatter),
+      init_subscription(#subscribe{
+        id = ID,
+        client = Client,
+        dbs = DBs,
+        read = Read,
+        deps = Deps,
+        conditions = Conditions,
+        params = Params
       });
     _->
       throw({client_not_authorized, Client})
-  end;
+  end.
+
+init_subscription(Subscribe = #subscribe{
+  conditions = {<<".oid">>,'=',OID}
+})->
+  ecomet_subscription_object:subscribe(Subscribe#subscribe{
+    conditions = OID
+  });
 init_subscription(Subscribe = #subscribe{
   conditions = {<<".path">>,'=',Path}
 })->
   init_subscription(Subscribe#subscribe{
     conditions = {<<".oid">>,'=',?OID(Path)}
   });
-init_subscription(Subscribe = #subscribe{
-  client = Client,
-  conditions = Conditions0
-})->
+init_subscription(Subscribe)->
   % Query subscription
-  case ecomet_user:get_user_rights( Client ) of
-    {ok, UG} when is_list(UG)->
-      ecomet_subscription_query:subscribe(Subscribe#subscribe{
-        conditions = {'AND',[
-          Conditions0,
-          {'OR',[{<<".readgroups">>,'=',GID}||GID<-UG]}
-        ]}
-      });
-    {ok, is_admin} ->
-      ecomet_subscription_query:subscribe(Subscribe);
-    _->
-      throw({client_not_authorized, Client})
-  end.
+  ecomet_subscription_query:subscribe(Subscribe).
 
 compile_subscribe_read([<<".oid">>],_Formatter)->
   {

@@ -90,7 +90,7 @@ unsubscribe(Client, SubsID)->
 % Return unique candidate query references for a create or update commit in any order.
 % The object worker checks the full query conditions.
 find(Log)->
-  case ets:first(?S_INDEX) of
+  case try ets:first(?S_INDEX) catch _:_-> '$end_of_table' end of
     '$end_of_table' -> [];
     _ -> scan(Log)
   end.

@@ -50,6 +50,7 @@
 
 
 -export([
+  find_no_index_test/1,
   transform_test/1,
   index_test/1,
   query_get/3
@@ -58,6 +59,7 @@
 
 all()->
   [
+    find_no_index_test,
     transform_test,
     index_test
   ].
@@ -87,6 +89,35 @@ end_per_testcase(_,_Config)->
 %--------------------------------------------------------------
 % Set bit
 %--------------------------------------------------------------
+% The object workers are started before the query server, they can get a commit
+% when the index is not created yet. There are no queries to find at this moment
+find_no_index_test(_Config) ->
+
+  ?assertEqual(undefined, whereis(ecomet_subscription_query)),
+  ?assertEqual(undefined, ets:whereis(?S_INDEX)),
+
+  Tags = ?NEW_SET([{<<"f1">>,<<"v1">>,simple}]),
+
+  assert_find_refs(
+    #{
+      action => create,
+      db => root,
+      tags => Tags
+    },
+    []
+  ),
+
+  assert_find_refs(
+    #{
+      action => update,
+      db => root,
+      tags => {Tags, ?EMPTY_SET, ?EMPTY_SET}
+    },
+    []
+  ),
+
+  ok.
+
 transform_test(_Config) ->
 
 

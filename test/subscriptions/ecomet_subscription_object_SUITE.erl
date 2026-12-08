@@ -22,11 +22,13 @@
 
 -export([
   not_exists_test/1,
+  subscribe_not_authorized_test/1,
   object_subscribe_test/1,
   object_stateless_test/1,
   object_no_feedback_test/1,
   object_delete_test/1,
   object_update_rights_test/1,
+  object_update_rights_logout_test/1,
   query_subscribe_test/1,
   query_cross_storage_test/1,
   query_additive_membership_test/1,
@@ -38,11 +40,16 @@
   query_no_feedback_test/1,
   query_update_rights_test/1,
   query_update_rights_keep_access_test/1,
+  query_rights_test/1,
+  query_update_rights_membership_test/1,
+  query_update_rights_multi_subscriptions_test/1,
+  query_init_not_exists_test/1,
   query_wait_test/1,
   verify_object_update_test/1,
   verify_object_delete_test/1,
   verify_query_add_test/1,
   verify_query_delete_test/1,
+  verify_query_rights_test/1,
   verify_noop_test/1
 ]).
 
@@ -84,7 +91,8 @@
 
 -record(q_client,{
   no_feedback,
-  read
+  read,
+  rights
 }).
 
 -record(o_sub,{
@@ -111,6 +119,7 @@
 all()->
   [
     not_exists_test,
+    subscribe_not_authorized_test,
     {group,object_subscribe},
     {group,query_subscribe},
     {group,verification}
@@ -125,7 +134,8 @@ groups()->
         object_stateless_test,
         object_no_feedback_test,
         object_delete_test,
-        object_update_rights_test
+        object_update_rights_test,
+        object_update_rights_logout_test
       ]
     },
     {query_subscribe,
@@ -142,6 +152,10 @@ groups()->
         query_no_feedback_test,
         query_update_rights_test,
         query_update_rights_keep_access_test,
+        query_rights_test,
+        query_update_rights_membership_test,
+        query_update_rights_multi_subscriptions_test,
+        query_init_not_exists_test,
         query_wait_test
       ]
     },
@@ -152,6 +166,7 @@ groups()->
         verify_object_delete_test,
         verify_query_add_test,
         verify_query_delete_test,
+        verify_query_rights_test,
         verify_noop_test
       ]
     }
@@ -331,6 +346,66 @@ not_exists_test(_Config)->
     })
   ),
   [?assertEqual(State0, sys:get_state(W)) || W <- AllWorkers],
+
+  ok.
+
+% The client must be logged in. The check is common for all the types of subscriptions
+subscribe_not_authorized_test(Config)->
+  P1 = ?GET(p1,Config),
+  F1 = ?GET(f1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  O = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"subscribe_not_authorized_test">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F1,
+    <<"f1">> => <<"subscribe_not_authorized_test f1 value">>
+  })),
+
+  AllWorkers = [whereis(?NAME(N)) || N <-ecomet_subscription_pool:get_workers()],
+  States0 = [sys:get_state(W) || W <- AllWorkers],
+  QueryState0 = sys:get_state(ecomet_subscription_query),
+
+  % The client has no user context
+  Client = spawn(fun()-> timer:sleep(infinity) end),
+
+  [ ?assertThrow(
+      {client_not_authorized, Client},
+      ecomet_query:subscribe(
+        id1,
+        [root],
+        [<<"f1">>],
+        Conditions,
+        #{
+          stateless => false,
+          no_feedback => false,
+          client => Client
+        }
+      )
+    ) || Conditions <- [
+      % Object subscriptions
+      {<<".oid">>,'=',O},
+      {<<".path">>,'=',<<"/root/F1/subscribe_not_authorized_test">>},
+      % Query subscription
+      {<<"f1">>,'=',<<"subscribe_not_authorized_test f1 value">>}
+    ]],
+
+  % The default client is the calling process
+  Self = self(),
+  Caller = spawn(fun()->
+    Self ! {self(), catch ecomet_query:subscribe(id1, [root], [<<"f1">>], {<<".oid">>,'=',O})}
+  end),
+  ?assertEqual(
+    {client_not_authorized, Caller},
+    from_client(Caller, 1000)
+  ),
+
+  % No subscriptions are created
+  ?assertEqual(States0, [sys:get_state(W) || W <- AllWorkers]),
+  ?assertEqual(QueryState0, sys:get_state(ecomet_subscription_query)),
+
+  exit(Client, kill),
 
   ok.
 
@@ -1471,6 +1546,118 @@ object_update_rights_test(Config)->
 
   ok.
 
+% The client that has lost its user context is treated as a client without rights.
+% It must not break the notifications for the other clients
+object_update_rights_logout_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  UG1 = ?GET(ug1,Config),
+  UG2 = ?GET(ug2,Config),
+  U2 = ?GET(u2,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object_update_rights_logout_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  O = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object1">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<".readgroups">> => [UG1, UG2],
+    <<"f1">> => <<"f1 value">>,
+    <<"f2">> => <<"f2 value">>
+  })),
+
+  W = whereis(?WORKER(O)),
+
+  Client1 = start_client(<<"user1">>),
+  Client2 = start_client(<<"user2">>),
+  timer:sleep(100),
+
+  [ ok = ecomet_query:subscribe(
+      id1,
+      [root],
+      [<<"f1">>, <<"f2">>],
+      {<<".oid">>,'=',O},
+      #{
+        stateless => false,
+        no_feedback => false,
+        client => Client
+      }
+    ) || Client <- [Client1, Client2] ],
+
+  Create = ?SUBSCRIPTION(
+    id1,
+    create,
+    O,
+    #{
+      <<"f1">> => <<"f1 value">>,
+      <<"f2">> => <<"f2 value">>
+    }
+  ),
+  ?assertEqual([Create], client_messages(Client1)),
+  ?assertEqual([Create], client_messages(Client2)),
+
+  ok = client_run(Client1, fun()-> ecomet_user:logout() end),
+  ?assertEqual({error, user_undefined}, ecomet_user:get_user_rights(Client1)),
+
+  % Client1 is still a member of the read groups but it's not logged in any more
+  ecomet:edit_object(ecomet:open(O),#{
+    <<".readgroups">> => [UG1, UG2, U2],
+    <<"f1">> => <<"f1 value 2">>
+  }),
+
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, delete, O, #{})],
+    client_messages(Client1)
+  ),
+
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, update, O, #{ <<"f1">> => <<"f1 value 2">> })],
+    client_messages(Client2)
+  ),
+
+  #state{
+    objects = #{
+      O := #object{
+        clients = ObjectClients,
+        fields = ObjectFields
+      }
+    }
+  } = sys:get_state(W),
+
+  ?assertEqual(
+    #{
+      Client1 => #o_client{
+        access = false,
+        subs = [id1]
+      },
+      Client2 => #o_client{
+        access = true,
+        subs = [id1]
+      }
+    },
+    ObjectClients
+  ),
+
+  ?assertEqual(
+    #{
+      <<"f1">> => <<"f1 value 2">>,
+      <<"f2">> => <<"f2 value">>
+    },
+    ObjectFields
+  ),
+
+  exit(Client1, stop),
+  exit(Client2, stop),
+  timer:sleep(100),
+
+  ok.
+
 query_subscribe_test(Config)->
   P1 = ?GET(p1,Config),
 
@@ -1620,7 +1807,8 @@ query_subscribe_test(Config)->
             Client1 := #{
               id1 := #q_client{
                 no_feedback = false,
-                read = _
+                read = _,
+                rights = is_admin
               }
             }
           },
@@ -1637,7 +1825,8 @@ query_subscribe_test(Config)->
             Client2 := #{
               id1 := #q_client{
                 no_feedback = false,
-                read = _
+                read = _,
+                rights = is_admin
               }
             }
           },
@@ -1693,10 +1882,12 @@ query_subscribe_test(Config)->
       clients = #{},
       queries = [Q1_ref],
       fields = #{
+        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f2">> => <<"f2 value">>
       },
       fields_ref = #{
+        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f2">> => 1
       }
@@ -1724,10 +1915,12 @@ query_subscribe_test(Config)->
       clients = #{},
       queries = [Q2_ref],
       fields = #{
+        <<".readgroups">> => none,
         <<"f2">> => <<"f2 value">>,
         <<"f3">> => 23
       },
       fields_ref = #{
+        <<".readgroups">> => 1,
         <<"f2">> => 1,
         <<"f3">> => 1
       }
@@ -1779,10 +1972,12 @@ query_subscribe_test(Config)->
       clients = #{},
       queries = [Q1_ref],
       fields = #{
+        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f2">> => <<"f2 value">>
       },
       fields_ref = #{
+        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f2">> => 1
       }
@@ -1865,10 +2060,12 @@ query_subscribe_test(Config)->
       clients = #{},
       queries = [Q2_ref],
       fields = #{
+        <<".readgroups">> => none,
         <<"f2">> => <<"f2 value">>,
         <<"f3">> => 23
       },
       fields_ref = #{
+        <<".readgroups">> => 1,
         <<"f2">> => 1,
         <<"f3">> => 1
       }
@@ -2342,6 +2539,9 @@ query_simultaneous_add_overlap_refcount_test(Config)->
   ?assertEqual(true, maps:is_key(<<".object">>, ObjectFields2)),
   ?assertEqual(2, maps:get(<<".object">>, ObjectFieldsRef2)),
   ?assertEqual(2, maps:get(<<"f4">>, ObjectFieldsRef2)),
+  % Every query needs the rights of the object to check the access of its clients
+  ?assertEqual(none, maps:get(<<".readgroups">>, ObjectFields2)),
+  ?assertEqual(2, maps:get(<<".readgroups">>, ObjectFieldsRef2)),
 
   #query{
     set = Q1_Set
@@ -2379,6 +2579,8 @@ query_simultaneous_add_overlap_refcount_test(Config)->
   ?assertEqual(true, maps:is_key(<<".object">>, ObjectFields3)),
   ?assertEqual(1, maps:get(<<".object">>, ObjectFieldsRef3)),
   ?assertEqual(1, maps:get(<<"f4">>, ObjectFieldsRef3)),
+  ?assertEqual(none, maps:get(<<".readgroups">>, ObjectFields3)),
+  ?assertEqual(1, maps:get(<<".readgroups">>, ObjectFieldsRef3)),
 
   #query{
     set = Q1_Set3
@@ -2674,13 +2876,15 @@ query_same_test(Config)->
           Client1 := #{
             id1 := #q_client{
               no_feedback = false,
-              read = _
+              read = _,
+              rights = is_admin
             }
           },
           Client2 := #{
             id2 := #q_client{
               no_feedback = false,
-              read = _
+              read = _,
+              rights = is_admin
             }
           }
         },
@@ -2696,10 +2900,12 @@ query_same_test(Config)->
       clients = #{},
       queries = [Q1_ref],
       fields = #{
+        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f2">> => <<"f2 value">>
       },
       fields_ref = #{
+        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f2">> => 1
       }
@@ -2755,10 +2961,12 @@ query_same_test(Config)->
       clients = #{},
       queries = [Q1_ref],
       fields = #{
+        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value 2">>,
         <<"f2">> => <<"f2 value">>
       },
       fields_ref = #{
+        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f2">> => 1
       }
@@ -2917,11 +3125,13 @@ query_light_update_test(Config)->
       },
       queries = [Q1_ref],
       fields = #{
+        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f4">> => <<"f4 value">>,
         <<"f5">> => 23
       },
       fields_ref = #{
+        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f4">> => 1,
         <<"f5">> => 2
@@ -2971,11 +3181,13 @@ query_light_update_test(Config)->
       },
       queries = [Q1_ref],
       fields = #{
+        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f4">> => <<"f4 value 2">>,
         <<"f5">> => 23
       },
       fields_ref = #{
+        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f4">> => 1,
         <<"f5">> => 2
@@ -3030,11 +3242,13 @@ query_light_update_test(Config)->
       },
       queries = [Q1_ref],
       fields = #{
+        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f4">> => <<"f4 value 2">>,
         <<"f5">> => 34
       },
       fields_ref = #{
+        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f4">> => 1,
         <<"f5">> => 2
@@ -3162,10 +3376,12 @@ query_stateless_test(Config)->
       clients = #{},
       queries = [Q1_ref],
       fields = #{
+        <<".readgroups">> => none,
         <<"f4">> => <<"f4 value">>,
         <<"f5">> => 23
       },
       fields_ref = #{
+        <<".readgroups">> => 1,
         <<"f4">> => 1,
         <<"f5">> => 1
       }
@@ -3289,13 +3505,15 @@ query_no_feedback_test(Config)->
         Client1 := #{
           id1 := #q_client{
             no_feedback = false,
-            read = _
+            read = _,
+            rights = is_admin
           }
         },
         Client2 := #{
           id1 := #q_client{
             no_feedback = true,
-            read = _
+            read = _,
+            rights = is_admin
           }
         }
       },
@@ -3374,7 +3592,8 @@ query_update_rights_test(Config)->
 
   UG1 = ?GET(ug1,Config),
   UG2 = ?GET(ug2,Config),
-
+  U1 = ?GET(u1,Config),
+  U2 = ?GET(u2,Config),
 
   ecomet:dirty_login(<<"system">>),
 
@@ -3394,18 +3613,22 @@ query_update_rights_test(Config)->
     <<"f3">> => 34
   })),
 
+  W = whereis(?WORKER(O)),
+
   Client1 = start_client(<<"user1">>),
   Client2 = start_client(<<"user2">>),
   timer:sleep(100),
+
+  Conditions = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f3">>,'=',34}
+  ]},
 
   ok = ecomet_query:subscribe(
     id1,
     [root],
     [<<"f1">>, <<"f2">>],
-    {'AND',[
-      {<<".folder">>,'=',F},
-      {<<"f3">>,'=',34}
-    ]},
+    Conditions,
     #{
       stateless => false,
       no_feedback => false,
@@ -3417,10 +3640,7 @@ query_update_rights_test(Config)->
     id1,
     [root],
     [<<"f1">>, <<"f2">>],
-    {'AND',[
-      {<<".folder">>,'=',F},
-      {<<"f3">>,'=',34}
-    ]},
+    Conditions,
     #{
       stateless => false,
       no_feedback => false,
@@ -3445,6 +3665,71 @@ query_update_rights_test(Config)->
   ?assertEqual(
     message_timeout,
     from_client(Client2, 1000)
+  ),
+
+  % The rights are not a part of the query conditions, the clients share the same query.
+  % Each client is checked against the rights of the object
+  #state{
+    objects = W_S1_Objects,
+    queries = W_S1_Queries
+  } = sys:get_state(W),
+
+  [Q_ref] = [
+    Ref || {Ref, #query{conditions = QueryConditions}} <- maps:to_list(W_S1_Queries),
+      QueryConditions =:= Conditions
+  ],
+
+  Rights1 = ordsets:from_list([U1, UG1]),
+  Rights2 = ordsets:from_list([U2, UG2]),
+
+  #query{
+    clients = W_S1_QueryClients,
+    set = W_S1_Set
+  } = maps:get(Q_ref, W_S1_Queries),
+
+  ?assertMatch(
+    #{
+      Client1 := #{
+        id1 := #q_client{
+          no_feedback = false,
+          read = _,
+          rights = Rights1
+        }
+      },
+      Client2 := #{
+        id1 := #q_client{
+          no_feedback = false,
+          read = _,
+          rights = Rights2
+        }
+      }
+    },
+    W_S1_QueryClients
+  ),
+  ?assertEqual(2, map_size(W_S1_QueryClients)),
+
+  ?assertEqual(
+    ecomet_resultset:add_oid(O, ecomet_resultset:new()),
+    W_S1_Set
+  ),
+
+  ?assertEqual(
+    #object{
+      instance = ecomet_object:construct(O),
+      clients = #{},
+      queries = [Q_ref],
+      fields = #{
+        <<".readgroups">> => [UG1],
+        <<"f1">> => <<"f1 value">>,
+        <<"f2">> => <<"f2 value">>
+      },
+      fields_ref = #{
+        <<".readgroups">> => 1,
+        <<"f1">> => 1,
+        <<"f2">> => 1
+      }
+    },
+    maps:get(O, W_S1_Objects)
   ),
 
   ecomet:edit_object(ecomet:open(O),#{
@@ -3491,6 +3776,18 @@ query_update_rights_test(Config)->
     from_client(Client2)
   ),
 
+  % The worker keeps the actual rights of the object
+  #state{
+    objects = #{
+      O := #object{
+        fields = #{
+          <<".readgroups">> := W_S2_ReadGroups
+        }
+      }
+    }
+  } = sys:get_state(W),
+  ?assertEqual(ordsets:from_list([UG1, UG2]), W_S2_ReadGroups),
+
   ecomet:edit_object(ecomet:open(O),#{
     <<".readgroups">> => [UG2]
   }),
@@ -3527,6 +3824,34 @@ query_update_rights_test(Config)->
       #{}
     ),
     from_client(Client2, 1000)
+  ),
+
+  % Nobody has rights to read the object but it still satisfies the query.
+  % The worker keeps it to notify the clients when they get the rights
+  #state{
+    objects = W_S3_Objects,
+    queries = #{
+      Q_ref := #query{
+        set = W_S3_Set
+      }
+    }
+  } = sys:get_state(W),
+
+  ?assertEqual(
+    true,
+    ecomet_resultset:contains(O, W_S3_Set)
+  ),
+
+  ?assertMatch(
+    #object{
+      queries = [Q_ref],
+      fields = #{
+        <<".readgroups">> := [],
+        <<"f1">> := <<"f1 value 2">>,
+        <<"f2">> := <<"f2 value">>
+      }
+    },
+    maps:get(O, W_S3_Objects)
   ),
 
   ecomet:edit_object(ecomet:open(O),#{
@@ -3712,9 +4037,691 @@ query_update_rights_keep_access_test(Config)->
 
   ok.
 
+% The rights are not a part of the query conditions, the clients with different rights
+% share the same query. A client is notified only about the objects that it has rights to read
+query_rights_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  UG1 = ?GET(ug1,Config),
+  UG2 = ?GET(ug2,Config),
+  U1 = ?GET(u1,Config),
+  U2 = ?GET(u2,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_rights_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  CreateObject =
+    fun(Name, ReadGroups)->
+      ?OID(ecomet:create_object(#{
+        <<".name">> => Name,
+        <<".pattern">> => P1,
+        <<".folder">> => F,
+        <<".readgroups">> => ReadGroups,
+        <<"f1">> => <<Name/binary, " f1">>,
+        <<"f3">> => 12,
+        <<"f4">> => <<Name/binary, " f4">>
+      }))
+    end,
+
+  O1 = CreateObject(<<"object1">>, [UG1]),
+  O2 = CreateObject(<<"object2">>, [UG2]),
+  O3 = CreateObject(<<"object3">>, [UG1, UG2]),
+  % Only admins can read the object
+  O4 = CreateObject(<<"object4">>, none),
+
+  Client1 = start_client(<<"user1">>),
+  Client2 = start_client(<<"user2">>),
+  Admin = start_client(<<"system">>),
+  timer:sleep(100),
+
+  Conditions = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f3">>,'=',12}
+  ]},
+
+  Subscribe =
+    fun(Client)->
+      ecomet_query:subscribe(
+        id1,
+        [root],
+        [<<"f1">>, <<"f4">>],
+        Conditions,
+        #{
+          stateless => false,
+          no_feedback => false,
+          client => Client
+        }
+      )
+    end,
+
+  Create =
+    fun(OID, Name)->
+      ?SUBSCRIPTION(
+        id1,
+        create,
+        OID,
+        #{
+          <<"f1">> => <<Name/binary, " f1">>,
+          <<"f4">> => <<Name/binary, " f4">>
+        }
+      )
+    end,
+
+  %-----------The first client initializes the query---------------------
+  ok = Subscribe(Client1),
+
+  ?assertEqual(
+    lists:sort([
+      Create(O1, <<"object1">>),
+      Create(O3, <<"object3">>)
+    ]),
+    client_messages(Client1)
+  ),
+
+  %-----------The other clients join the query---------------------------
+  ok = Subscribe(Client2),
+
+  ?assertEqual(
+    lists:sort([
+      Create(O2, <<"object2">>),
+      Create(O3, <<"object3">>)
+    ]),
+    client_messages(Client2)
+  ),
+
+  ok = Subscribe(Admin),
+
+  ?assertEqual(
+    lists:sort([
+      Create(O1, <<"object1">>),
+      Create(O2, <<"object2">>),
+      Create(O3, <<"object3">>),
+      Create(O4, <<"object4">>)
+    ]),
+    client_messages(Admin)
+  ),
+
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+
+  Rights1 = ordsets:from_list([U1, UG1]),
+  Rights2 = ordsets:from_list([U2, UG2]),
+
+  [ begin
+      #state{
+        queries = Queries
+      } = sys:get_state(?NAME(N)),
+
+      % The clients are in the same query, each one has its own rights
+      [QueryClients] = [
+        QClients || #query{conditions = QueryConditions, clients = QClients} <- maps:values(Queries),
+          QueryConditions =:= Conditions
+      ],
+
+      ?assertMatch(
+        #{
+          Client1 := #{
+            id1 := #q_client{
+              rights = Rights1
+            }
+          },
+          Client2 := #{
+            id1 := #q_client{
+              rights = Rights2
+            }
+          },
+          Admin := #{
+            id1 := #q_client{
+              rights = is_admin
+            }
+          }
+        },
+        QueryClients
+      ),
+      ?assertEqual(3, map_size(QueryClients))
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  %-----------New object-------------------------------------------------
+  O5 = CreateObject(<<"object5">>, [UG2]),
+
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([Create(O5, <<"object5">>)], client_messages(Client2)),
+  ?assertEqual([Create(O5, <<"object5">>)], client_messages(Admin)),
+
+  %-----------Update-----------------------------------------------------
+  ecomet:edit_object(ecomet:open(O1), #{ <<"f1">> => <<"object1 f1 2">> }),
+
+  UpdateO1 = ?SUBSCRIPTION(id1, update, O1, #{ <<"f1">> => <<"object1 f1 2">> }),
+  ?assertEqual([UpdateO1], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+  ?assertEqual([UpdateO1], client_messages(Admin)),
+
+  %-----------Light update (no index changes)----------------------------
+  ecomet:edit_object(ecomet:open(O2), #{ <<"f4">> => <<"object2 f4 2">> }),
+
+  UpdateO2 = ?SUBSCRIPTION(id1, update, O2, #{ <<"f4">> => <<"object2 f4 2">> }),
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([UpdateO2], client_messages(Client2)),
+  ?assertEqual([UpdateO2], client_messages(Admin)),
+
+  %-----------The object without read groups-----------------------------
+  ecomet:edit_object(ecomet:open(O4), #{ <<"f1">> => <<"object4 f1 2">> }),
+
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, update, O4, #{ <<"f1">> => <<"object4 f1 2">> })],
+    client_messages(Admin)
+  ),
+
+  %-----------The object doesn't meet the conditions any more------------
+  ecomet:edit_object(ecomet:open(O1), #{ <<"f3">> => 13 }),
+
+  DeleteO1 = ?SUBSCRIPTION(id1, delete, O1, #{}),
+  ?assertEqual([DeleteO1], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+  ?assertEqual([DeleteO1], client_messages(Admin)),
+
+  %-----------The object meets the conditions again----------------------
+  ecomet:edit_object(ecomet:open(O1), #{ <<"f3">> => 12 }),
+
+  CreateO1 = ?SUBSCRIPTION(
+    id1,
+    create,
+    O1,
+    #{
+      <<"f1">> => <<"object1 f1 2">>,
+      <<"f4">> => <<"object1 f4">>
+    }
+  ),
+  ?assertEqual([CreateO1], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+  ?assertEqual([CreateO1], client_messages(Admin)),
+
+  %-----------Delete objects---------------------------------------------
+  ok = ecomet:delete_object(ecomet:open(O2)),
+
+  DeleteO2 = ?SUBSCRIPTION(id1, delete, O2, #{}),
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([DeleteO2], client_messages(Client2)),
+  ?assertEqual([DeleteO2], client_messages(Admin)),
+
+  ok = ecomet:delete_object(ecomet:open(O3)),
+
+  DeleteO3 = ?SUBSCRIPTION(id1, delete, O3, #{}),
+  ?assertEqual([DeleteO3], client_messages(Client1)),
+  ?assertEqual([DeleteO3], client_messages(Client2)),
+  ?assertEqual([DeleteO3], client_messages(Admin)),
+
+  ok = ecomet:delete_object(ecomet:open(O4)),
+
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+  ?assertEqual([?SUBSCRIPTION(id1, delete, O4, #{})], client_messages(Admin)),
+
+  exit(Client1, stop),
+  exit(Client2, stop),
+  exit(Admin, stop),
+  timer:sleep(100),
+
+  ok.
+
+% The rights of the object and its membership in the query are changed by the same commit
+query_update_rights_membership_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  UG1 = ?GET(ug1,Config),
+  UG2 = ?GET(ug2,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_update_rights_membership_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  O = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object1">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<".readgroups">> => [UG1],
+    <<"f1">> => <<"f1 value">>,
+    <<"f3">> => 12
+  })),
+
+  W = whereis(?WORKER(O)),
+
+  Client1 = start_client(<<"user1">>),
+  Client2 = start_client(<<"user2">>),
+  timer:sleep(100),
+
+  Conditions = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f3">>,'=',12}
+  ]},
+
+  [ ok = ecomet_query:subscribe(
+      id1,
+      [root],
+      [<<"f1">>],
+      Conditions,
+      #{
+        stateless => false,
+        no_feedback => false,
+        client => Client
+      }
+    ) || Client <- [Client1, Client2] ],
+
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, create, O, #{ <<"f1">> => <<"f1 value">> })],
+    client_messages(Client1)
+  ),
+  ?assertEqual([], client_messages(Client2)),
+
+  #state{
+    queries = Queries1
+  } = sys:get_state(W),
+
+  [Q_ref] = [
+    Ref || {Ref, #query{conditions = QueryConditions}} <- maps:to_list(Queries1),
+      QueryConditions =:= Conditions
+  ],
+
+  %-----------The object leaves the query--------------------------------
+  % Client2 gets the rights but the object is not in the query already
+  ecomet:edit_object(ecomet:open(O),#{
+    <<".readgroups">> => [UG2],
+    <<"f3">> => 13
+  }),
+
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, delete, O, #{})],
+    client_messages(Client1)
+  ),
+  ?assertEqual([], client_messages(Client2)),
+
+  #state{
+    objects = Objects2,
+    queries = #{
+      Q_ref := #query{
+        set = Set2
+      }
+    }
+  } = sys:get_state(W),
+
+  ?assertEqual(false, maps:is_key(O, Objects2)),
+  ?assertEqual(false, ecomet_resultset:contains(O, Set2)),
+
+  %-----------The object comes back to the query-------------------------
+  % Client2 loses the rights, it must not see the object
+  ecomet:edit_object(ecomet:open(O),#{
+    <<".readgroups">> => [UG1],
+    <<"f1">> => <<"f1 value 2">>,
+    <<"f3">> => 12
+  }),
+
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, create, O, #{ <<"f1">> => <<"f1 value 2">> })],
+    client_messages(Client1)
+  ),
+  ?assertEqual([], client_messages(Client2)),
+
+  #state{
+    objects = Objects3,
+    queries = #{
+      Q_ref := #query{
+        set = Set3
+      }
+    }
+  } = sys:get_state(W),
+
+  ?assertEqual(true, ecomet_resultset:contains(O, Set3)),
+
+  ?assertEqual(
+    #object{
+      instance = ecomet_object:construct(O),
+      clients = #{},
+      queries = [Q_ref],
+      fields = #{
+        <<".readgroups">> => [UG1],
+        <<"f1">> => <<"f1 value 2">>
+      },
+      fields_ref = #{
+        <<".readgroups">> => 1,
+        <<"f1">> => 1
+      }
+    },
+    maps:get(O, Objects3)
+  ),
+
+  %-----------The object stays in the query------------------------------
+  % The rights are changed along with the subscribed field
+  ecomet:edit_object(ecomet:open(O),#{
+    <<".readgroups">> => [UG2],
+    <<"f1">> => <<"f1 value 3">>
+  }),
+
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, delete, O, #{})],
+    client_messages(Client1)
+  ),
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, create, O, #{ <<"f1">> => <<"f1 value 3">> })],
+    client_messages(Client2)
+  ),
+
+  exit(Client1, stop),
+  exit(Client2, stop),
+  timer:sleep(100),
+
+  ok.
+
+% The object is in several queries, the clients have several subscriptions.
+% When the rights of the object are changed every subscription is notified
+query_update_rights_multi_subscriptions_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  UG1 = ?GET(ug1,Config),
+  UG2 = ?GET(ug2,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_update_rights_multi_subscriptions_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  O = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object1">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<".readgroups">> => [UG1],
+    <<"f1">> => <<"f1 value">>,
+    <<"f2">> => <<"f2 value">>,
+    <<"f3">> => 12
+  })),
+
+  W = whereis(?WORKER(O)),
+
+  Client1 = start_client(<<"user1">>),
+  Client2 = start_client(<<"user2">>),
+  timer:sleep(100),
+
+  Conditions1 = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f3">>,'=',12}
+  ]},
+  Conditions2 = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<".name">>,'=',<<"object1">>}
+  ]},
+
+  [ ok = ecomet_query:subscribe(
+      ID,
+      [root],
+      Fields,
+      Conditions,
+      #{
+        stateless => false,
+        no_feedback => false,
+        client => Client
+      }
+    ) || {Client, ID, Fields, Conditions} <- [
+      % Client1 has subscriptions to the different queries
+      {Client1, id1, [<<"f1">>], Conditions1},
+      {Client1, id2, [<<"f2">>], Conditions2},
+      % Client2 has two subscriptions to the same query
+      {Client2, id1, [<<"f1">>], Conditions1},
+      {Client2, id2, [<<"f1">>], Conditions1}
+    ]],
+
+  ?assertEqual(
+    lists:sort([
+      ?SUBSCRIPTION(id1, create, O, #{ <<"f1">> => <<"f1 value">> }),
+      ?SUBSCRIPTION(id2, create, O, #{ <<"f2">> => <<"f2 value">> })
+    ]),
+    client_messages(Client1)
+  ),
+  ?assertEqual([], client_messages(Client2)),
+
+  #state{
+    objects = #{
+      O := #object{
+        queries = ObjectQueries,
+        fields_ref = ObjectFieldsRef
+      }
+    }
+  } = sys:get_state(W),
+
+  ?assertEqual(2, length(ObjectQueries)),
+  ?assertEqual(
+    #{
+      <<".readgroups">> => 2,
+      <<"f1">> => 1,
+      <<"f2">> => 1
+    },
+    ObjectFieldsRef
+  ),
+
+  %-----------Client1 loses the rights, Client2 gets them----------------
+  ecomet:edit_object(ecomet:open(O),#{
+    <<".readgroups">> => [UG2]
+  }),
+
+  ?assertEqual(
+    lists:sort([
+      ?SUBSCRIPTION(id1, delete, O, #{}),
+      ?SUBSCRIPTION(id2, delete, O, #{})
+    ]),
+    client_messages(Client1)
+  ),
+  ?assertEqual(
+    lists:sort([
+      ?SUBSCRIPTION(id1, create, O, #{ <<"f1">> => <<"f1 value">> }),
+      ?SUBSCRIPTION(id2, create, O, #{ <<"f1">> => <<"f1 value">> })
+    ]),
+    client_messages(Client2)
+  ),
+
+  %-----------Client1 gets the rights back, Client2 keeps them-----------
+  ecomet:edit_object(ecomet:open(O),#{
+    <<".readgroups">> => [UG1, UG2],
+    <<"f2">> => <<"f2 value 2">>
+  }),
+
+  ?assertEqual(
+    lists:sort([
+      ?SUBSCRIPTION(id1, create, O, #{ <<"f1">> => <<"f1 value">> }),
+      ?SUBSCRIPTION(id2, create, O, #{ <<"f2">> => <<"f2 value 2">> })
+    ]),
+    client_messages(Client1)
+  ),
+  % Client2 is not subscribed to the changed field
+  ?assertEqual([], client_messages(Client2)),
+
+  %-----------Client1 keeps the rights, Client2 loses them---------------
+  ecomet:edit_object(ecomet:open(O),#{
+    <<".readgroups">> => [UG1],
+    <<"f2">> => <<"f2 value 3">>
+  }),
+
+  % Only the subscription to the changed field gets the update
+  ?assertEqual(
+    [?SUBSCRIPTION(id2, update, O, #{ <<"f2">> => <<"f2 value 3">> })],
+    client_messages(Client1)
+  ),
+  ?assertEqual(
+    lists:sort([
+      ?SUBSCRIPTION(id1, delete, O, #{}),
+      ?SUBSCRIPTION(id2, delete, O, #{})
+    ]),
+    client_messages(Client2)
+  ),
+
+  exit(Client1, stop),
+  exit(Client2, stop),
+  timer:sleep(100),
+
+  ok.
+
+% The initial set of the query is taken from the index. An object from the set can be
+% already deleted when the worker initializes the query, it must be dropped from the query
+query_init_not_exists_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_init_not_exists_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  [O1, Deleted] = [
+    ?OID(ecomet:create_object(#{
+      <<".name">> => Name,
+      <<".pattern">> => P1,
+      <<".folder">> => F,
+      <<"f1">> => <<"f1 value">>,
+      <<"f2">> => <<"f2 value">>,
+      <<"f3">> => 12
+    })) || Name <- [<<"object1">>, <<"object2">>]
+  ],
+
+  ok = ecomet:delete_object(ecomet:open(Deleted)),
+
+  Client = start_client(<<"system">>),
+  timer:sleep(100),
+
+  Deps = [<<"f1">>,<<"f2">>],
+  Read =
+    fun(Changes, Fields)->
+      maps:with(Changes -- (Changes -- Deps),Fields)
+    end,
+
+  Q_ref = make_ref(),
+
+  InitSet = lists:foldl(
+    fun ecomet_resultset:add_oid/2,
+    ecomet_resultset:new(),
+    [O1, Deleted]
+  ),
+
+  ok = ecomet_subscription_object:init_query(
+    Q_ref,
+    #subscribe{
+      id = id1,
+      client = Client,
+      dbs = [root],
+      read = Read,
+      deps = Deps,
+      conditions = {'AND',[
+        {<<".folder">>,'=',F},
+        {<<"f3">>,'=',12}
+      ]},
+      params = #{
+        stateless => false,
+        no_feedback => false
+      }
+    },
+    InitSet
+  ),
+
+  ?assertEqual(
+    [
+      ?SUBSCRIPTION(
+        id1,
+        create,
+        O1,
+        #{
+          <<"f1">> => <<"f1 value">>,
+          <<"f2">> => <<"f2 value">>
+        }
+      )
+    ],
+    client_messages(Client)
+  ),
+
+  % Every worker has initialized the query, the deleted object is not in it
+  [ begin
+      #state{
+        objects = Objects,
+        queries = #{
+          Q_ref := #query{
+            clients = QueryClients,
+            set = Set
+          }
+        }
+      } = sys:get_state(?NAME(N)),
+
+      ?assertMatch(
+        #{
+          Client := #{
+            id1 := #q_client{
+              rights = is_admin
+            }
+          }
+        },
+        QueryClients
+      ),
+
+      ?assertEqual(false, maps:is_key(Deleted, Objects)),
+      ?assertEqual(false, ecomet_resultset:contains(Deleted, Set))
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  #state{
+    objects = #{
+      O1 := #object{
+        queries = O1_Queries
+      }
+    },
+    queries = #{
+      Q_ref := #query{
+        set = O1_Set
+      }
+    }
+  } = sys:get_state(whereis(?WORKER(O1))),
+
+  ?assertEqual([Q_ref], O1_Queries),
+  ?assertEqual(
+    ecomet_resultset:add_oid(O1, ecomet_resultset:new()),
+    O1_Set
+  ),
+
+  % The query is not registered in the query server, remove it from the workers
+  ok = ecomet_subscription_object:remove_query_client(Q_ref, Client, id1),
+
+  [ begin
+      #state{
+        objects = Objects,
+        queries = Queries
+      } = sys:get_state(?NAME(N)),
+
+      ?assertEqual(false, maps:is_key(Q_ref, Queries)),
+      ?assertEqual(false, maps:is_key(O1, Objects))
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  exit(Client, stop),
+  timer:sleep(100),
+
+  ok.
+
 query_wait_test(Config)->
 
   P1 = ?GET(p1,Config),
+
+  UG1 = ?GET(ug1,Config),
+  U1 = ?GET(u1,Config),
 
   ecomet:dirty_login(<<"system">>),
 
@@ -3734,6 +4741,7 @@ query_wait_test(Config)->
     <<".name">> => <<"object1">>,
     <<".pattern">> => P1,
     <<".folder">> => F,
+    <<".readgroups">> => [UG1],
     <<"f1">> => <<"f1 value">>,
     <<"f2">> => <<"f2 value">>,
     <<"f3">> => 12,
@@ -3772,6 +4780,12 @@ query_wait_test(Config)->
     },
     W1_S1_Queries
   ),
+
+  % The query is not initialized yet, it has no clients to remove
+  ok = ecomet_subscription_object:remove_query_client(Q1_ref, Client1, id1),
+  ?assertEqual(W1_State1, sys:get_state(W1)),
+
+  Rights1 = ordsets:from_list([U1, UG1]),
 
   Deps = [<<"f1">>,<<"f2">>],
   Read =
@@ -3835,10 +4849,12 @@ query_wait_test(Config)->
         clients = #{},
         queries = [Q1_ref],
         fields = #{
+          <<".readgroups">> => [UG1],
           <<"f1">> => <<"f1 value">>,
           <<"f2">> => <<"f2 value">>
         },
         fields_ref = #{
+          <<".readgroups">> => 1,
           <<"f1">> => 1,
           <<"f2">> => 1
         }
@@ -3860,7 +4876,8 @@ query_wait_test(Config)->
           Client1 => #{
             id1 => #q_client{
               no_feedback = false,
-              read = Read
+              read = Read,
+              rights = Rights1
             }
           }
         },
@@ -3957,7 +4974,8 @@ query_wait_test(Config)->
         Client1 => #{
           id2 => #q_client{
             no_feedback = false,
-            read = Read
+            read = Read,
+            rights = Rights1
           }
         }
       },
@@ -4003,6 +5021,24 @@ client_run(Client, Fun)->
   Client ! {self(), client_run, Fun},
   receive
     {Client, result, Result} -> Result
+  end.
+
+%% All the notifications that the client has got so far.
+%% A commit puts the notifications into the mailboxes of the workers before it returns,
+%% the subscription requests go to the workers through the query server. So when they all
+%% and the client itself have passed their mailboxes there is nothing left on the way
+client_messages(Client)->
+  sys:get_state(ecomet_subscription_query),
+  [sys:get_state(?NAME(N)) || N <-ecomet_subscription_pool:get_workers()],
+  ok = client_run(Client, fun()-> ok end),
+  lists:sort(client_mailbox(Client)).
+
+client_mailbox(Client)->
+  case from_client(Client, 0) of
+    message_timeout ->
+      [];
+    Message ->
+      [Message | client_mailbox(Client)]
   end.
 
 verify_object_update_test(Config)->
@@ -4372,6 +5408,112 @@ verify_query_delete_test(Config)->
   ?assertEqual(undefined, maps:get(O, Objects1, undefined)),
 
   exit(Client, stop),
+  timer:sleep(100),
+
+  ok.
+
+% The rights of the object are stale in the state of the worker.
+% The clients of the query are notified according to the actual rights
+verify_query_rights_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  UG1 = ?GET(ug1,Config),
+  UG2 = ?GET(ug2,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  Unique = integer_to_binary(erlang:unique_integer([positive, monotonic])),
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"verify_query_rights_test_", Unique/binary>>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  O = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object1">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<".readgroups">> => [UG1],
+    <<"f1">> => <<"verify query rights f1">>,
+    <<"f2">> => <<"verify query rights f2">>,
+    <<"f3">> => 12
+  })),
+
+  Client1 = start_client(<<"user1">>),
+  Client2 = start_client(<<"user2">>),
+  timer:sleep(100),
+
+  [ ok = ecomet_query:subscribe(
+      id_verify_query_rights,
+      [root],
+      [<<"f1">>, <<"f2">>],
+      {'AND',[
+        {<<".folder">>,'=',F},
+        {<<"f3">>,'=',12}
+      ]},
+      #{
+        stateless => false,
+        no_feedback => false,
+        client => Client
+      }
+    ) || Client <- [Client1, Client2] ],
+
+  Create = ?SUBSCRIPTION(
+    id_verify_query_rights,
+    create,
+    O,
+    #{
+      <<"f1">> => <<"verify query rights f1">>,
+      <<"f2">> => <<"verify query rights f2">>
+    }
+  ),
+  Delete = ?SUBSCRIPTION(id_verify_query_rights, delete, O, #{}),
+
+  ?assertEqual([Create], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+
+  Worker = whereis(?WORKER(O)),
+  StaleState = sys:get_state(Worker),
+
+  ecomet:edit_object(ecomet:open(O), #{
+    <<".readgroups">> => [UG2]
+  }),
+
+  ?assertEqual([Delete], client_messages(Client1)),
+  ?assertEqual([Create], client_messages(Client2)),
+
+  sys:replace_state(Worker, fun(_State)-> StaleState end),
+
+  ?assertEqual(ok, ecomet_subscription_object:verify()),
+
+  ?assertEqual([Delete], client_messages(Client1)),
+  ?assertEqual([Create], client_messages(Client2)),
+
+  #state{
+    objects = #{
+      O := #object{
+        fields = Fields
+      }
+    }
+  } = sys:get_state(Worker),
+
+  ?assertEqual(
+    #{
+      <<".readgroups">> => [UG2],
+      <<"f1">> => <<"verify query rights f1">>,
+      <<"f2">> => <<"verify query rights f2">>
+    },
+    Fields
+  ),
+
+  % The state is actual, nobody is notified
+  ?assertEqual(ok, ecomet_subscription_object:verify()),
+
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+
+  exit(Client1, stop),
+  exit(Client2, stop),
   timer:sleep(100),
 
   ok.
