@@ -5,7 +5,6 @@
 -include("ecomet.hrl").
 -include("ecomet_subscription.hrl").
 
--define(CALL_TIMEOUT, infinity).
 -define(S_INDEX,ecomet_subscriptions_index).
 
 %%=================================================================
@@ -48,6 +47,14 @@
   index
 }).
 
+-record(init_query,{
+  key,
+  index,
+  conditions,
+  subs,
+  pid
+}).
+
 -record(client,{
   monitor_ref,
   subs
@@ -72,10 +79,8 @@
 subscribe(Subscription=#subscribe{ })->
   case whereis(?MODULE) of
     PID when is_pid(PID) ->
-      case gen_server:call(?MODULE, Subscription, ?CALL_TIMEOUT) of
-        ok -> ok;
-        {error, Error} -> throw(Error)
-      end;
+      gen_server:cast(?MODULE, {subscribe, Subscription}),
+      ok;
     _->
       throw(subscriptions_off)
   end.
@@ -214,19 +219,29 @@ init([]) ->
 %%===================================================================
 %% OTP generic server callbacks
 %%===================================================================
-handle_call(#subscribe{} = Subscription, _From, State0) ->
+handle_call(Request, From, State) ->
+  ?LOGWARNING("unexpected call request ~p from ~p", [Request, From]),
+  {reply, {error, not_supported}, State}.
 
+handle_cast({subscribe, Subscription}, State0) ->
   try
     State = add_subscription(Subscription, State0),
-    {reply, ok, State}
+    {noreply, State}
   catch
     _:E:S->
       ?LOGERROR("add object subscription error: ~p, stack ~p",[E,S]),
-      {reply, {error, E}, State0}
+      {noreply, State0}
   end;
-handle_call(Request, From, State) ->
-  ?LOGWARNING("unexpected call request ~p from ~p", [Request, From]),
-  {reply, ok, State}.
+
+handle_cast({init_query, Ref, InitSet}, State0) ->
+  try
+    State = start_query(Ref, InitSet, State0),
+    {noreply, State}
+  catch
+    _:E:S->
+      ?LOGERROR("~p start query error: ~p, stack ~p",[Ref,E,S]),
+      {noreply, State0}
+  end;
 
 handle_cast({unsubscribe, Client, SubsID}, State0) ->
   try
@@ -320,25 +335,40 @@ add_query_client(
 
 add_query_client(
     Ref,
-    Subscription,
+    Subscription = #subscribe{
+      client = ClientID,
+      id = SubsID
+    },
     State0 = #state{
       queries = Queries0
     }
 )->
 
-  % Add new subscription to the existing query
-  Query0 = #query{
-    count = Count0
-  } = maps:get(Ref, Queries0),
+  Query =
+    case maps:get(Ref, Queries0) of
+      Query0 = #query{
+        count = Count0
+      } ->
+        % Add new subscription to the existing query
+        ecomet_subscription_object:add_query_client(Ref, Subscription),
+        Query0#query{
+          count = Count0 + 1
+        };
+      Query0 = #init_query{
+        subs = Subs0
+      } ->
+        % The query has no initial set yet, the subscription waits for it
+        Subs = Subs0#{
+          {ClientID, SubsID} => Subscription
+        },
+        Query0#init_query{
+          subs = Subs
+        }
+    end,
 
-  Query = Query0#query{
-    count = Count0 + 1
-  },
   Queries = Queries0#{
     Ref => Query
   },
-
-  ecomet_subscription_object:add_query_client(Ref, Subscription),
 
   State0#state{
     queries = Queries
@@ -346,7 +376,9 @@ add_query_client(
 
 init_query(
     Key,
-    Subscription0 = #subscribe{
+    Subscription = #subscribe{
+      client = ClientID,
+      id = SubsID,
       conditions = Conditions0,
       dbs = DBs
     },
@@ -369,90 +401,194 @@ init_query(
     end,
   Index = compile_index( Tags, IndexDBs ),
 
-  try
-    build_index(Index, Ref),
+  build_index(Index, Ref),
 
-    % Prepare initial set
-    InitSet = ecomet_query:system(DBs,rs,Conditions0),
-    Subscription = Subscription0#subscribe{
-      conditions = Conditions
+  % Prepare initial set. The index is already built, the workers keep
+  % the objects committed in the meantime until the query is started
+  Self = self(),
+  PID = spawn_link(fun()->
+    Set = ecomet_query:system(DBs,rs,Conditions0),
+    InitSet = ecomet_subscription_object:group_by_workers(Set),
+    gen_server:cast(Self, {init_query, Ref, InitSet})
+  end),
+
+  Query = #init_query{
+    key = Key,
+    index = Index,
+    conditions = Conditions,
+    subs = #{
+      {ClientID, SubsID} => Subscription
     },
+    pid = PID
+  },
 
-    ecomet_subscription_object:init_query(Ref, Subscription, InitSet),
+  Queries = Queries0#{
+    Ref => Query
+  },
 
-    Query = #query{
-      key = Key,
-      count = 1,
-      index = Index
-    },
+  Key2Ref = Key2Ref0#{
+    Key => Ref
+  },
 
-    Queries = Queries0#{
-      Ref => Query
-    },
+  State0#state{
+    key2ref = Key2Ref,
+    queries = Queries
+  }.
 
-    Key2Ref = Key2Ref0#{
-      Key => Ref
-    },
-
-    State0#state{
-      key2ref = Key2Ref,
-      queries = Queries
+start_query(
+    Ref,
+    InitSet,
+    State0 = #state{
+      queries = Queries0
     }
-  catch
-    Class:Reason:Stack ->
-      catch destroy_index(Index, Ref),
-      erlang:raise(Class, Reason, Stack)
+)->
+  case Queries0 of
+    #{
+      Ref := #init_query{
+        key = Key,
+        index = Index,
+        conditions = Conditions,
+        subs = Subs
+      }
+    } ->
+      % Only the subscriptions that are still waiting reach the workers
+      [Subscription0 | Rest] = maps:values(Subs),
+      Subscription = Subscription0#subscribe{
+        conditions = Conditions
+      },
+
+      ecomet_subscription_object:init_query(Ref, Subscription, InitSet),
+      [ecomet_subscription_object:add_query_client(Ref, S) || S <- Rest],
+
+      Query = #query{
+        key = Key,
+        count = map_size(Subs),
+        index = Index
+      },
+
+      Queries = Queries0#{
+        Ref => Query
+      },
+
+      State0#state{
+        queries = Queries
+      };
+    _->
+      % The query was cancelled when the initial set was already sent
+      State0
   end.
+
+cancel_query(
+    Ref,
+    #init_query{
+      key = Key,
+      index = Index,
+      pid = PID
+    },
+    State0 = #state{
+      key2ref = Key2Ref0,
+      queries = Queries0
+    }
+)->
+  destroy_index(Index, Ref),
+
+  unlink(PID),
+  exit(PID, kill),
+
+  % The workers keep the objects committed since the index was built
+  ecomet_subscription_object:cancel_query(Ref),
+
+  State0#state{
+    queries = maps:remove(Ref, Queries0),
+    key2ref = maps:remove(Key, Key2Ref0)
+  }.
 
 remove_query_client(
     ClientID,
     SubsID,
     State0 = #state{
       clients = Clients,
-      key2ref = Key2Ref0,
-      queries = Queries0
+      queries = Queries
     }
 )->
 
   Ref = sub2ref(ClientID, SubsID, Clients),
   if
     is_reference( Ref ) ->
-      Query0= #query{
-        key = Key,
-        count = Count0,
-        index = Index
-      } = maps:get(Ref, Queries0),
-
-      Count = Count0 - 1,
-      Queries =
-        if
-          Count > 0->
-            Query = Query0#query{
-              count = Count
-            },
-            Queries0#{
-              Ref => Query
-            };
-          true ->
-            destroy_index(Index, Ref),
-            maps:remove(Ref, Queries0)
-        end,
-
-      Key2Ref =
-        case maps:is_key(Ref, Queries) of
-          true -> Key2Ref0;
-          _-> maps:remove(Key, Key2Ref0)
-        end,
-
-      ecomet_subscription_object:remove_query_client(Ref, ClientID, SubsID),
-
-      State0#state{
-        queries = Queries,
-        key2ref = Key2Ref
-      };
-
+      remove_query_client(Ref, maps:get(Ref, Queries), ClientID, SubsID, State0);
     true ->
       State0
+  end.
+
+remove_query_client(
+    Ref,
+    Query0 = #query{
+      key = Key,
+      count = Count0,
+      index = Index
+    },
+    ClientID,
+    SubsID,
+    State0 = #state{
+      key2ref = Key2Ref0,
+      queries = Queries0
+    }
+)->
+
+  Count = Count0 - 1,
+  Queries =
+    if
+      Count > 0->
+        Query = Query0#query{
+          count = Count
+        },
+        Queries0#{
+          Ref => Query
+        };
+      true ->
+        destroy_index(Index, Ref),
+        maps:remove(Ref, Queries0)
+    end,
+
+  Key2Ref =
+    case maps:is_key(Ref, Queries) of
+      true -> Key2Ref0;
+      _-> maps:remove(Key, Key2Ref0)
+    end,
+
+  ecomet_subscription_object:remove_query_client(Ref, ClientID, SubsID),
+
+  State0#state{
+    queries = Queries,
+    key2ref = Key2Ref
+  };
+remove_query_client(
+    Ref,
+    Query0 = #init_query{
+      subs = Subs0
+    },
+    ClientID,
+    SubsID,
+    State0 = #state{
+      queries = Queries0
+    }
+)->
+
+  % The workers don't know the subscription yet, it only waits for the initial set
+  Subs = maps:remove({ClientID, SubsID}, Subs0),
+  if
+    map_size(Subs) > 0 ->
+      Query = Query0#init_query{
+        subs = Subs
+      },
+      Queries = Queries0#{
+        Ref => Query
+      },
+      State0#state{
+        queries = Queries
+      };
+    true ->
+      cancel_query(Ref, Query0, State0)
   end.
 
 add_client(

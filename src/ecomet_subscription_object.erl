@@ -30,9 +30,11 @@
 %%        Query API
 %%=================================================================
 -export([
+  group_by_workers/1,
   init_query/3,
   add_query_client/2,
-  remove_query_client/3
+  remove_query_client/3,
+  cancel_query/1
 ]).
 
 %%=================================================================
@@ -181,21 +183,21 @@ broadcast_nodes([], _OID, _Message)->
 %%=================================================================
 %%        Query API
 %%=================================================================
-init_query(Ref, Subscription, InitSet)->
-  % Group the set by workers
-  ByWorkers =
-    ecomet_resultset:foldl(
-      fun(OID, Acc)->
-        Worker = ?WORKER(OID),
-        WorkerAcc0= maps:get(Worker, Acc),
-        Acc#{
-          Worker => ecomet_resultset:add_oid(OID, WorkerAcc0)
-        }
-      end,
-      maps:from_list([{?NAME(N), ecomet_resultset:new()}|| N <- ecomet_subscription_pool:get_workers()]),
-      InitSet
-    ),
+group_by_workers(Set)->
+  ecomet_resultset:foldl(
+    fun(OID, Acc)->
+      Worker = ?WORKER(OID),
+      WorkerAcc0= maps:get(Worker, Acc),
+      Acc#{
+        Worker => ecomet_resultset:add_oid(OID, WorkerAcc0)
+      }
+    end,
+    maps:from_list([{?NAME(N), ecomet_resultset:new()}|| N <- ecomet_subscription_pool:get_workers()]),
+    Set
+  ).
 
+% The initial set has to be grouped by workers
+init_query(Ref, Subscription, ByWorkers)->
   maps:foreach(
     fun(Worker, Set)->
       gen_server:cast(Worker, {init_query, Ref, Subscription, Set})
@@ -209,6 +211,10 @@ add_query_client(Ref, Subscription)->
 
 remove_query_client(Ref, ClientID, SubsID)->
   [gen_server:cast(?NAME(N), {remove_query_client, Ref, ClientID, SubsID}) || N <-ecomet_subscription_pool:get_workers()],
+  ok.
+
+cancel_query(Ref)->
+  [gen_server:cast(?NAME(N), {cancel_query, Ref}) || N <-ecomet_subscription_pool:get_workers()],
   ok.
 
 %%=================================================================
@@ -283,6 +289,17 @@ handle_cast({remove_query_client, Ref, ClientID, SubsID}, State0) ->
   catch
     _:E:S->
       ?LOGERROR("remove query client error: ~p, stack ~p",[E,S]),
+      {noreply, State0}
+  end;
+
+handle_cast({cancel_query, Ref}, State0) ->
+  ?LOGDEBUG("cancel_query: Ref ~p",[Ref]),
+  try
+    State = cancel_query(Ref, State0),
+    {noreply, State}
+  catch
+    _:E:S->
+      ?LOGERROR("cancel query error: ~p, stack ~p",[E,S]),
       {noreply, State0}
   end;
 
@@ -565,6 +582,23 @@ remove_query_client(
       State0;
     _->
       ?LOGWARNING("attempt to remove client from unknown query ~p",[Ref]),
+      State0
+  end.
+
+cancel_query(
+    Ref,
+    State0 = #state{
+      queries = Queries0
+    }
+)->
+  case Queries0 of
+    #{Ref := #wait_query{}}->
+      % The query is cancelled before it is initialized, the objects wait for nothing
+      Queries = maps:remove(Ref, Queries0),
+      State0#state{
+        queries = Queries
+      };
+    _->
       State0
   end.
 

@@ -43,7 +43,10 @@
   query_rights_test/1,
   query_update_rights_membership_test/1,
   query_update_rights_multi_subscriptions_test/1,
+  query_group_by_workers_test/1,
   query_init_not_exists_test/1,
+  query_async_init_test/1,
+  query_async_cancel_test/1,
   query_wait_test/1,
   verify_object_update_test/1,
   verify_object_delete_test/1,
@@ -77,6 +80,15 @@
 
 -record(wait_query,{
   set
+}).
+
+% The query in the query server until it gets its initial set
+-record(init_query,{
+  key,
+  index,
+  conditions,
+  subs,
+  pid
 }).
 
 -record(client,{
@@ -155,7 +167,10 @@ groups()->
         query_rights_test,
         query_update_rights_membership_test,
         query_update_rights_multi_subscriptions_test,
+        query_group_by_workers_test,
         query_init_not_exists_test,
+        query_async_init_test,
+        query_async_cancel_test,
         query_wait_test
       ]
     },
@@ -296,6 +311,7 @@ init_per_testcase(_,Config)->
   Config.
 
 end_per_testcase(_,_Config)->
+  catch meck:unload(),
   ok.
 
 %--------------------------------------------------------------
@@ -1725,6 +1741,7 @@ query_subscribe_test(Config)->
       client => Client2
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -2195,6 +2212,7 @@ query_cross_storage_test(Config)->
       client => Client
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     message_timeout,
@@ -2307,6 +2325,7 @@ query_additive_membership_test(Config)->
       client => Client2
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -2477,6 +2496,7 @@ query_simultaneous_add_overlap_refcount_test(Config)->
       client => Client2
     }
   ),
+  wait_queries(),
 
   ?assertEqual(message_timeout, from_client(Client1, 1000)),
   ?assertEqual(message_timeout, from_client(Client2, 1000)),
@@ -2606,6 +2626,7 @@ query_simultaneous_add_overlap_refcount_test(Config)->
       client => Client3
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -2665,6 +2686,7 @@ query_multi_subscriptions_per_client_test(Config)->
       client => Client
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -2689,6 +2711,7 @@ query_multi_subscriptions_per_client_test(Config)->
       client => Client
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -2825,6 +2848,7 @@ query_same_test(Config)->
       client => Client2
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -3076,6 +3100,7 @@ query_light_update_test(Config)->
       client => Client2
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -3327,6 +3352,7 @@ query_stateless_test(Config)->
       client => Client2
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -3459,6 +3485,7 @@ query_no_feedback_test(Config)->
       client => Client2
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -3647,6 +3674,7 @@ query_update_rights_test(Config)->
       client => Client2
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -3988,6 +4016,7 @@ query_update_rights_keep_access_test(Config)->
       client => Client2
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -4574,6 +4603,54 @@ query_update_rights_multi_subscriptions_test(Config)->
 
 % The initial set of the query is taken from the index. An object from the set can be
 % already deleted when the worker initializes the query, it must be dropped from the query
+% The initial set of a query is split by the workers that are in charge of the objects
+query_group_by_workers_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_group_by_workers_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  OIDs = lists:sort([
+    ?OID(ecomet:create_object(#{
+      <<".name">> => <<"object", (integer_to_binary(I))/binary>>,
+      <<".pattern">> => P1,
+      <<".folder">> => F
+    })) || I <- lists:seq(1, 30)
+  ]),
+
+  Workers = [?NAME(N) || N <-ecomet_subscription_pool:get_workers()],
+
+  % Every worker has its set even if it is in charge of no objects
+  ?assertEqual(
+    maps:from_list([{W, ecomet_resultset:new()} || W <- Workers]),
+    ecomet_subscription_object:group_by_workers(ecomet_resultset:new())
+  ),
+
+  InitSet = lists:foldl(
+    fun ecomet_resultset:add_oid/2,
+    ecomet_resultset:new(),
+    OIDs
+  ),
+
+  ByWorkers = ecomet_subscription_object:group_by_workers(InitSet),
+
+  ?assertEqual(
+    lists:sort(Workers),
+    lists:sort(maps:keys(ByWorkers))
+  ),
+
+  [ ?assertEqual(
+      [OID || OID <- OIDs, ?WORKER(OID) =:= W],
+      set_oids(maps:get(W, ByWorkers))
+    ) || W <- Workers ],
+
+  ok.
+
 query_init_not_exists_test(Config)->
   P1 = ?GET(p1,Config),
 
@@ -4632,7 +4709,7 @@ query_init_not_exists_test(Config)->
         no_feedback => false
       }
     },
-    InitSet
+    ecomet_subscription_object:group_by_workers(InitSet)
   ),
 
   ?assertEqual(
@@ -4712,6 +4789,390 @@ query_init_not_exists_test(Config)->
     end || N <-ecomet_subscription_pool:get_workers() ],
 
   exit(Client, stop),
+  timer:sleep(100),
+
+  ok.
+
+% The initial set of a query is prepared in a separate process. The workers keep the objects
+% committed in the meantime and check them when the query gets the set
+query_async_init_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_async_init_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  CreateObject =
+    fun(Name, F3)->
+      ?OID(ecomet:create_object(#{
+        <<".name">> => Name,
+        <<".pattern">> => P1,
+        <<".folder">> => F,
+        <<"f1">> => <<Name/binary, " f1">>,
+        <<"f3">> => F3
+      }))
+    end,
+
+  % The objects of the initial set
+  [Kept, Updated, Left, Deleted] = [
+    CreateObject(Name, 12) || Name <- [<<"kept">>, <<"updated">>, <<"left">>, <<"deleted">>]
+  ],
+  % The object doesn't satisfy the query yet
+  Joined = CreateObject(<<"joined">>, 34),
+
+  Client1 = start_client(<<"system">>),
+  Client2 = start_client(<<"system">>),
+  timer:sleep(100),
+
+  Conditions = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f3">>,'=',12}
+  ]},
+
+  Subscribe =
+    fun(Client)->
+      ecomet_query:subscribe(
+        id1,
+        [root],
+        [<<"f1">>],
+        Conditions,
+        #{
+          stateless => false,
+          no_feedback => false,
+          client => Client
+        }
+      )
+    end,
+
+  Create =
+    fun(OID, Name)->
+      ?SUBSCRIPTION(
+        id1,
+        create,
+        OID,
+        #{
+          <<"f1">> => <<Name/binary, " f1">>
+        }
+      )
+    end,
+
+  mock_query_wait(),
+
+  %-----------The query waits for its initial set------------------------
+  ok = Subscribe(Client1),
+  Init = init_process(),
+
+  [Q_ref] = ecomet_subscription_query:find(
+    #{
+      action => create,
+      db => root,
+      tags => ?NEW_SET([
+        {<<".folder">>,F,simple},
+        {<<"f3">>,12,simple}
+      ])
+    }
+  ),
+
+  %-----------The commits in the meantime--------------------------------
+  ecomet:edit_object(ecomet:open(Updated), #{ <<"f1">> => <<"updated 2 f1">> }),
+  ecomet:edit_object(ecomet:open(Left), #{ <<"f3">> => 34 }),
+  ok = ecomet:delete_object(ecomet:open(Deleted)),
+  ecomet:edit_object(ecomet:open(Joined), #{ <<"f3">> => 12 }),
+  Created = CreateObject(<<"created">>, 12),
+  Gone = CreateObject(<<"gone">>, 12),
+  ok = ecomet:delete_object(ecomet:open(Gone)),
+  Other = CreateObject(<<"other">>, 34),
+
+  All = [Kept, Updated, Left, Deleted, Joined, Created, Gone, Other],
+
+  % The workers keep the objects that the query has to check, they don't follow them yet
+  Wait = lists:sort([Updated, Left, Joined, Created, Gone]),
+  [ begin
+      #state{
+        objects = Objects,
+        queries = Queries
+      } = sys:get_state(?NAME(N)),
+
+      ?assertEqual(
+        [OID || OID <- Wait, ?WORKER(OID) =:= ?NAME(N)],
+        case Queries of
+          #{ Q_ref := #wait_query{ set = WaitSet } } -> set_oids(WaitSet);
+          _-> []
+        end
+      ),
+
+      ?assertEqual(#{}, maps:with(All, Objects))
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  %-----------The other client joins the waiting query-------------------
+  ok = Subscribe(Client2),
+
+  {state, QueryServerQueries, _Key2Ref, _Clients} = sys:get_state(ecomet_subscription_query),
+  #{
+    Q_ref := #init_query{
+      subs = Subs,
+      pid = Init
+    }
+  } = QueryServerQueries,
+  ?assertEqual(
+    lists:sort([{Client1, id1}, {Client2, id1}]),
+    lists:sort(maps:keys(Subs))
+  ),
+
+  % The clients get nothing until the query has its initial set
+  [sys:get_state(?NAME(N)) || N <-ecomet_subscription_pool:get_workers()],
+  [ begin
+      ok = client_run(Client, fun()-> ok end),
+      ?assertEqual([], client_mailbox(Client))
+    end || Client <- [Client1, Client2] ],
+
+  %-----------The query gets the initial set-----------------------------
+  Init ! release,
+
+  % The clients see the actual objects
+  Creates = lists:sort([
+    Create(Kept, <<"kept">>),
+    Create(Updated, <<"updated 2">>),
+    Create(Joined, <<"joined">>),
+    Create(Created, <<"created">>)
+  ]),
+  ?assertEqual(Creates, client_messages(Client1)),
+  ?assertEqual(Creates, client_messages(Client2)),
+
+  % The workers follow only the objects that satisfy the query
+  InQuery = lists:sort([Kept, Updated, Joined, Created]),
+  [ begin
+      #state{
+        objects = Objects,
+        queries = #{
+          Q_ref := #query{
+            clients = QueryClients,
+            set = Set
+          }
+        }
+      } = sys:get_state(?NAME(N)),
+
+      WorkerOIDs = [OID || OID <- InQuery, ?WORKER(OID) =:= ?NAME(N)],
+      ?assertEqual(WorkerOIDs, set_oids(Set)),
+      ?assertEqual(WorkerOIDs, lists:sort(maps:keys(maps:with(All, Objects)))),
+
+      ?assertMatch(
+        #{
+          Client1 := #{
+            id1 := #q_client{
+              rights = is_admin
+            }
+          },
+          Client2 := #{
+            id1 := #q_client{
+              rights = is_admin
+            }
+          }
+        },
+        QueryClients
+      )
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  %-----------The query follows the commits------------------------------
+  ecomet:edit_object(ecomet:open(Left), #{ <<"f3">> => 12 }),
+
+  ?assertEqual([Create(Left, <<"left">>)], client_messages(Client1)),
+  ?assertEqual([Create(Left, <<"left">>)], client_messages(Client2)),
+
+  ecomet:edit_object(ecomet:open(Updated), #{ <<"f1">> => <<"updated 3 f1">> }),
+
+  UpdateUpdated = ?SUBSCRIPTION(id1, update, Updated, #{ <<"f1">> => <<"updated 3 f1">> }),
+  ?assertEqual([UpdateUpdated], client_messages(Client1)),
+  ?assertEqual([UpdateUpdated], client_messages(Client2)),
+
+  ok = ecomet:delete_object(ecomet:open(Created)),
+
+  DeleteCreated = ?SUBSCRIPTION(id1, delete, Created, #{}),
+  ?assertEqual([DeleteCreated], client_messages(Client1)),
+  ?assertEqual([DeleteCreated], client_messages(Client2)),
+
+  exit(Client1, stop),
+  exit(Client2, stop),
+  timer:sleep(100),
+
+  ok.
+
+% The query is cancelled when it has lost all its clients before it has got the initial set.
+% The workers don't keep the objects for it anymore
+query_async_cancel_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_async_cancel_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  CreateObject =
+    fun(Name)->
+      ?OID(ecomet:create_object(#{
+        <<".name">> => Name,
+        <<".pattern">> => P1,
+        <<".folder">> => F,
+        <<"f1">> => <<Name/binary, " f1">>,
+        <<"f3">> => 12
+      }))
+    end,
+
+  O1 = CreateObject(<<"object1">>),
+
+  Client1 = start_client(<<"system">>),
+  Client2 = start_client(<<"system">>),
+  timer:sleep(100),
+
+  Conditions = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f3">>,'=',12}
+  ]},
+
+  Subscribe =
+    fun(Client)->
+      ecomet_query:subscribe(
+        id1,
+        [root],
+        [<<"f1">>],
+        Conditions,
+        #{
+          stateless => false,
+          no_feedback => false,
+          client => Client
+        }
+      )
+    end,
+
+  Create =
+    fun(OID, Name)->
+      ?SUBSCRIPTION(
+        id1,
+        create,
+        OID,
+        #{
+          <<"f1">> => <<Name/binary, " f1">>
+        }
+      )
+    end,
+
+  Log = #{
+    action => create,
+    db => root,
+    tags => ?NEW_SET([
+      {<<".folder">>,F,simple},
+      {<<"f3">>,12,simple}
+    ])
+  },
+
+  AllWorkers = [whereis(?NAME(N)) || N <-ecomet_subscription_pool:get_workers()],
+  States0 = [sys:get_state(W) || W <- AllWorkers],
+  QueryState0 = sys:get_state(ecomet_subscription_query),
+
+  mock_query_wait(),
+
+  %-----------The client unsubscribes from the waiting query-------------
+  ok = Subscribe(Client1),
+  Init1 = init_process(),
+  [Q1_ref] = ecomet_subscription_query:find(Log),
+
+  O2 = CreateObject(<<"object2">>),
+
+  #state{
+    queries = W2_Queries
+  } = sys:get_state(whereis(?WORKER(O2))),
+
+  ?assertEqual(
+    #wait_query{
+      set = ecomet_resultset:add_oid(O2, ecomet_resultset:new())
+    },
+    maps:get(Q1_ref, W2_Queries)
+  ),
+
+  Init1MRef = erlang:monitor(process, Init1),
+  ok = ecomet_query:unsubscribe(Client1, id1),
+
+  % The initial set is not needed anymore
+  receive
+    {'DOWN', Init1MRef, process, Init1, Init1Reason}->
+      ?assertEqual(killed, Init1Reason)
+  after
+    1000->
+      error(init_process_is_not_killed)
+  end,
+
+  % The query has gone from everywhere
+  ?assertEqual(QueryState0, sys:get_state(ecomet_subscription_query)),
+  ?assertEqual([], ecomet_subscription_query:find(Log)),
+  ?assertEqual(States0, [sys:get_state(W) || W <- AllWorkers]),
+
+  ?assertEqual([], client_messages(Client1)),
+
+  % The workers don't wait for the query anymore
+  O3 = CreateObject(<<"object3">>),
+  ?assertEqual(States0, [sys:get_state(W) || W <- AllWorkers]),
+
+  %-----------The client dies when its query waits-----------------------
+  ok = Subscribe(Client2),
+  Init2 = init_process(),
+  [Q2_ref] = ecomet_subscription_query:find(Log),
+  ?assertNotEqual(Q1_ref, Q2_ref),
+
+  O4 = CreateObject(<<"object4">>),
+
+  #state{
+    queries = W4_Queries
+  } = sys:get_state(whereis(?WORKER(O4))),
+
+  ?assertEqual(
+    #wait_query{
+      set = ecomet_resultset:add_oid(O4, ecomet_resultset:new())
+    },
+    maps:get(Q2_ref, W4_Queries)
+  ),
+
+  Init2MRef = erlang:monitor(process, Init2),
+  exit(Client2, stop),
+
+  receive
+    {'DOWN', Init2MRef, process, Init2, Init2Reason}->
+      ?assertEqual(killed, Init2Reason)
+  after
+    1000->
+      error(init_process_is_not_killed)
+  end,
+
+  ?assertEqual(QueryState0, sys:get_state(ecomet_subscription_query)),
+  ?assertEqual([], ecomet_subscription_query:find(Log)),
+  ?assertEqual(States0, [sys:get_state(W) || W <- AllWorkers]),
+
+  %-----------The same query is subscribed again-------------------------
+  ok = Subscribe(Client1),
+  init_process() ! release,
+
+  ?assertEqual(
+    lists:sort([
+      Create(O1, <<"object1">>),
+      Create(O2, <<"object2">>),
+      Create(O3, <<"object3">>),
+      Create(O4, <<"object4">>)
+    ]),
+    client_messages(Client1)
+  ),
+
+  [Q3_ref] = ecomet_subscription_query:find(Log),
+  ?assertEqual(false, lists:member(Q3_ref, [Q1_ref, Q2_ref])),
+
+  exit(Client1, stop),
   timer:sleep(100),
 
   ok.
@@ -4811,7 +5272,7 @@ query_wait_test(Config)->
         no_feedback => false
       }
     },
-    ecomet_resultset:new()
+    ecomet_subscription_object:group_by_workers(ecomet_resultset:new())
   ),
   timer:sleep(100),
 
@@ -4934,7 +5395,7 @@ query_wait_test(Config)->
         no_feedback => false
       }
     },
-    ecomet_resultset:new()
+    ecomet_subscription_object:group_by_workers(ecomet_resultset:new())
   ),
   timer:sleep(100),
 
@@ -4984,6 +5445,56 @@ query_wait_test(Config)->
     maps:get(Q2_ref, W2_S4_Queries)
   ),
 
+  %---------------The query is cancelled before it is initialized---------------------------
+  O3 = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object3">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<"f1">> => <<"f1 value">>,
+    <<"f2">> => <<"f2 value">>,
+    <<"f3">> => 56
+  })),
+
+  W3 = whereis(?WORKER(O3)),
+
+  Workers = [whereis(?NAME(N)) || N <-ecomet_subscription_pool:get_workers()],
+  States5 = [sys:get_state(W) || W <- Workers],
+  ?LOGDEBUG("States5 ~p",[States5]),
+
+  #state{
+    queries = W3_S5_Queries
+  } = sys:get_state(W3),
+
+  [Q3_ref] = maps:keys(maps:without([Q1_ref, Q2_ref], W3_S5_Queries)),
+
+  ?assertEqual(
+    #wait_query{
+      set = ecomet_resultset:add_oid(O3, ecomet_resultset:new())
+    },
+    maps:get(Q3_ref, W3_S5_Queries)
+  ),
+
+  ok = ecomet_subscription_object:cancel_query(Q3_ref),
+
+  % Only the worker that keeps the object for the query drops it,
+  % the initialized queries are not affected
+  ?assertEqual(
+    [ if
+        W =:= W3 ->
+          S#state{
+            queries = maps:remove(Q3_ref, W3_S5_Queries)
+          };
+        true ->
+          S
+      end || {W, S} <- lists:zip(Workers, States5) ],
+    [sys:get_state(W) || W <- Workers]
+  ),
+
+  ?assertEqual(
+    message_timeout,
+    from_client(Client1)
+  ),
+
   exit(Client1, stop),
   timer:sleep(100),
   ok.
@@ -5023,12 +5534,55 @@ client_run(Client, Fun)->
     {Client, result, Result} -> Result
   end.
 
+%% The process that prepares the initial set of a query has got the set
+%% but it doesn't go on until the test case releases it
+mock_query_wait()->
+  Self = self(),
+  meck:new(ecomet_subscription_object, [passthrough]),
+  meck:expect(ecomet_subscription_object, group_by_workers, fun(Set)->
+    Self ! {init_query, self()},
+    receive
+      release -> meck:passthrough([Set])
+    end
+  end).
+
+init_process()->
+  receive
+    {init_query, PID}->
+      PID
+  after
+    1000->
+      error(init_process_is_not_started)
+  end.
+
+set_oids(Set)->
+  lists:sort(ecomet_resultset:foldl(fun(OID, Acc)-> [OID|Acc] end, [], Set)).
+
+%% A query subscription is not ready when the subscribe returns. The initial set of the query
+%% is prepared in a separate process, the query server sends the query to the workers when it gets the set
+wait_queries()->
+  {state, Queries, _Key2Ref, _Clients} = sys:get_state(ecomet_subscription_query),
+  case [PID || #init_query{pid = PID} <- maps:values(Queries)] of
+    []->
+      ok;
+    InitProcesses->
+      [ begin
+          MRef = erlang:monitor(process, PID),
+          receive
+            {'DOWN', MRef, process, PID, _}->
+              ok
+          end
+        end || PID <- InitProcesses ],
+      wait_queries()
+  end.
+
 %% All the notifications that the client has got so far.
 %% A commit puts the notifications into the mailboxes of the workers before it returns,
-%% the subscription requests go to the workers through the query server. So when they all
-%% and the client itself have passed their mailboxes there is nothing left on the way
+%% the subscription requests go to the workers through the query server when the queries
+%% have got their initial sets. So when they all and the client itself have passed
+%% their mailboxes there is nothing left on the way
 client_messages(Client)->
-  sys:get_state(ecomet_subscription_query),
+  wait_queries(),
   [sys:get_state(?NAME(N)) || N <-ecomet_subscription_pool:get_workers()],
   ok = client_run(Client, fun()-> ok end),
   lists:sort(client_mailbox(Client)).
@@ -5249,6 +5803,7 @@ verify_query_add_test(Config)->
       client => Client
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(
@@ -5360,6 +5915,7 @@ verify_query_delete_test(Config)->
       client => Client
     }
   ),
+  wait_queries(),
 
   ?assertEqual(
     ?SUBSCRIPTION(

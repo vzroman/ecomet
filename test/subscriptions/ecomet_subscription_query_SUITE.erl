@@ -17,6 +17,14 @@
   index
 }).
 
+-record(init_query,{
+  key,
+  index,
+  conditions,
+  subs,
+  pid
+}).
+
 -record(client,{
   monitor_ref,
   subs
@@ -51,8 +59,13 @@
 
 -export([
   find_no_index_test/1,
+  subscribe_off_test/1,
   transform_test/1,
   index_test/1,
+  init_query_test/1,
+  init_query_unsubscribe_test/1,
+  init_query_cancel_test/1,
+  init_query_client_down_test/1,
   query_get/3
 ]).
 
@@ -60,8 +73,13 @@
 all()->
   [
     find_no_index_test,
+    subscribe_off_test,
     transform_test,
-    index_test
+    index_test,
+    init_query_test,
+    init_query_unsubscribe_test,
+    init_query_cancel_test,
+    init_query_client_down_test
   ].
 
 groups()->
@@ -83,7 +101,8 @@ init_per_testcase(_,Config)->
   Config.
 
 end_per_testcase(_,_Config)->
-  catch meck:unload(zaya),
+  catch gen_server:stop(ecomet_subscription_sup),
+  catch meck:unload(),
   ok.
 
 %--------------------------------------------------------------
@@ -114,6 +133,29 @@ find_no_index_test(_Config) ->
       tags => {Tags, ?EMPTY_SET, ?EMPTY_SET}
     },
     []
+  ),
+
+  ok.
+
+% The subscriptions are off until the query server is started
+subscribe_off_test(_Config) ->
+
+  ?assertEqual(undefined, whereis(ecomet_subscription_query)),
+
+  ?assertThrow(
+    subscriptions_off,
+    ecomet_subscription_query:subscribe(#subscribe{
+      id = id1,
+      client = self(),
+      dbs = [db1],
+      read = fun maps:with/2,
+      deps = [<<"f1">>,<<"f2">>],
+      conditions = {<<"f1">>,'=', value1},
+      params = #{
+        stateless => false,
+        no_feedback => false
+      }
+    })
   ),
 
   ok.
@@ -161,6 +203,7 @@ transform_test(_Config) ->
   Key1 = ?key(Subscribe1),
 
   ok = ecomet_subscription_query:subscribe(Subscribe1),
+  wait_queries(),
 
   State1 = sys:get_state(QueryServer),
   ?LOGDEBUG("State1 ~p",[State1]),
@@ -262,13 +305,14 @@ transform_test(_Config) ->
   ?assertEqual(true, lists:member({process,Client2}, Monitors2)),
 
   %---------------Third subscription----------------------------
-  ?assertThrow(
-    {not_unique_subscription, id1},
-    ecomet_subscription_query:subscribe(Subscribe1#subscribe{
-      client = Client2,
-      conditions = {<<"f2">>,'=', value2}
-    })
-  ),
+  % The subscriptions are verified before they reach the query server,
+  % it doesn't reply to the client and ignores the not unique subscription
+  ok = ecomet_subscription_query:subscribe(Subscribe1#subscribe{
+    client = Client2,
+    conditions = {<<"f2">>,'=', value2}
+  }),
+  ?assertEqual(State2, sys:get_state(QueryServer)),
+
   Subscribe3 = Subscribe1#subscribe{
     id = id2,
     client = Client2,
@@ -277,6 +321,7 @@ transform_test(_Config) ->
   Key3 = ?key(Subscribe3),
 
   ok = ecomet_subscription_query:subscribe(Subscribe3),
+  wait_queries(),
 
   State3 = sys:get_state(QueryServer),
   ?LOGDEBUG("State3 ~p",[State3]),
@@ -512,6 +557,7 @@ index_test(_Config) ->
   ok = ecomet_subscription_query:subscribe(SimpleSubscribe),
   ok = ecomet_subscription_query:subscribe(MediumSubscribe),
   ok = ecomet_subscription_query:subscribe(ComplexSubscribe),
+  wait_queries(),
 
   SimpleKey = ?key(SimpleSubscribe),
   MediumKey = ?key(MediumSubscribe),
@@ -705,6 +751,7 @@ index_test(_Config) ->
     conditions = {'OR', [SimpleSubscribe#subscribe.conditions, {<<"x">>,'=',1}]}
   },
   ok = ecomet_subscription_query:subscribe(SharedSubscribe),
+  wait_queries(),
   #state{key2ref = Key2Ref4} = sys:get_state(QueryServer),
   SharedRef = maps:get(?key(SharedSubscribe), Key2Ref4),
   assert_indexes_present(SimpleIndex, SharedRef),
@@ -738,10 +785,776 @@ index_test(_Config) ->
   ok.
 
 %--------------------------------------------------------------
+% The initial set of a query is prepared in a separate process
+%--------------------------------------------------------------
+% The query waits for its initial set, the query server serves the other requests
+init_query_test(_Config) ->
+
+  QueryServer = start_query_server(),
+  State0 = sys:get_state(QueryServer),
+
+  Client1 = spawn(fun()-> timer:sleep(infinity) end),
+  Client2 = spawn(fun()-> timer:sleep(infinity) end),
+
+  Conditions1 = {<<"f1">>,'=', value1},
+  Subscribe1 = #subscribe{
+    id = id1,
+    client = Client1,
+    dbs = [db1],
+    read = fun maps:with/2,
+    deps = [<<"f1">>,<<"f2">>],
+    conditions = Conditions1,
+    params = #{
+      stateless => false,
+      no_feedback => false
+    }
+  },
+  Key1 = ?key(Subscribe1),
+  Index1 = expected_index(Conditions1, [db1]),
+
+  %---------------The query waits for the initial set----------------------------
+  ok = ecomet_subscription_query:subscribe(Subscribe1),
+  Init1 = init_process(Conditions1),
+
+  State1 = sys:get_state(QueryServer),
+  ?LOGDEBUG("State1 ~p",[State1]),
+
+  #state{
+    queries = Queries1,
+    key2ref = KeyRef1,
+    clients = Clients1
+  } = State1,
+
+  #{Key1 := Ref1} = KeyRef1,
+
+  ?assertEqual(
+    #{Key1 => Ref1},
+    KeyRef1
+  ),
+
+  ?assertEqual(
+    #{
+      Ref1 => #init_query{
+        key = Key1,
+        index = Index1,
+        conditions = Conditions1,
+        subs = #{
+          {Client1, id1} => Subscribe1
+        },
+        pid = Init1
+      }
+    },
+    Queries1
+  ),
+
+  #{
+    Client1 := C1 = #client{
+      monitor_ref = Client1MRef
+    }
+  } = Clients1,
+  ?assertEqual(
+    #{
+      Client1 => #client{
+        monitor_ref = Client1MRef,
+        subs = #{
+          id1 => Ref1
+        }
+      }
+    },
+    Clients1
+  ),
+
+  {monitors, Monitors1} = erlang:process_info(QueryServer, monitors),
+  ?assertEqual(true, lists:member({process,Client1}, Monitors1)),
+
+  {links, Links1} = erlang:process_info(QueryServer, links),
+  ?assertEqual(true, lists:member(Init1, Links1)),
+
+  % The index is built before the initial set is requested. The workers find the query
+  % and keep the objects committed in the meantime
+  assert_indexes_present(Index1, Ref1),
+  assert_find_refs(
+    #{
+      action => create,
+      db => db1,
+      tags => (hd(Index1))#index.'&'
+    },
+    [Ref1]
+  ),
+
+  % The workers get the query only with its initial set
+  ?assertEqual([], worker_requests()),
+
+  %---------------The second client joins the waiting query----------------------------
+  Subscribe2 = Subscribe1#subscribe{
+    client = Client2
+  },
+  ok = ecomet_subscription_query:subscribe(Subscribe2),
+
+  State2 = sys:get_state(QueryServer),
+  ?LOGDEBUG("State2 ~p",[State2]),
+
+  #state{
+    queries = Queries2,
+    key2ref = KeyRef1,
+    clients = Clients2
+  } = State2,
+
+  ?assertEqual(
+    #{
+      Ref1 => #init_query{
+        key = Key1,
+        index = Index1,
+        conditions = Conditions1,
+        subs = #{
+          {Client1, id1} => Subscribe1,
+          {Client2, id1} => Subscribe2
+        },
+        pid = Init1
+      }
+    },
+    Queries2
+  ),
+
+  #{
+    Client2 := #client{
+      monitor_ref = Client2MRef
+    }
+  } = Clients2,
+
+  ?assertEqual(
+    #{
+      Client1 => C1,
+      Client2 => #client{
+        monitor_ref = Client2MRef,
+        subs = #{
+          id1 => Ref1
+        }
+      }
+    },
+    Clients2
+  ),
+
+  ?assertEqual([], worker_requests()),
+
+  %---------------The other query doesn't wait for the first one----------------------------
+  Conditions3 = {<<"f2">>,'=', value2},
+  Subscribe3 = Subscribe1#subscribe{
+    id = id2,
+    conditions = Conditions3
+  },
+  Key3 = ?key(Subscribe3),
+
+  ok = ecomet_subscription_query:subscribe(Subscribe3),
+  Init3 = init_process(Conditions3),
+  InitSet3 = release(Init3),
+
+  State3 = sys:get_state(QueryServer),
+  ?LOGDEBUG("State3 ~p",[State3]),
+
+  #state{
+    queries = Queries3,
+    key2ref = KeyRef3,
+    clients = Clients3
+  } = State3,
+
+  #{Key3 := Ref3} = KeyRef3,
+  ?assertEqual(
+    #{
+      Key1 => Ref1,
+      Key3 => Ref3
+    },
+    KeyRef3
+  ),
+
+  Query3 = #query{
+    key = Key3,
+    count = 1,
+    index = expected_index(Conditions3, [db1])
+  },
+  ?assertEqual(
+    Queries2#{
+      Ref3 => Query3
+    },
+    Queries3
+  ),
+
+  ?assertEqual(
+    [
+      {init_query, [Ref3, Subscribe3, InitSet3]}
+    ],
+    worker_requests()
+  ),
+
+  %---------------The query gets the initial set----------------------------
+  InitSet1 = release(Init1),
+
+  State4 = sys:get_state(QueryServer),
+  ?LOGDEBUG("State4 ~p",[State4]),
+
+  ?assertEqual(
+    #state{
+      queries = #{
+        Ref1 => #query{
+          key = Key1,
+          count = 2,
+          index = Index1
+        },
+        Ref3 => Query3
+      },
+      key2ref = KeyRef3,
+      clients = Clients3
+    },
+    State4
+  ),
+
+  % All the waiting subscriptions reach the workers
+  [
+    {init_query, [Ref1, InitSubscribe, InitSet1]},
+    {add_query_client, [Ref1, AddSubscribe]}
+  ] = worker_requests(),
+  ?assertEqual(
+    lists:sort([Subscribe1, Subscribe2]),
+    lists:sort([InitSubscribe, AddSubscribe])
+  ),
+
+  assert_indexes_present(Index1, Ref1),
+
+  %---------------The started queries are removed as usual----------------------------
+  ecomet_subscription_query:unsubscribe( Client1, id1 ),
+  ecomet_subscription_query:unsubscribe( Client2, id1 ),
+  ecomet_subscription_query:unsubscribe( Client1, id2 ),
+
+  ?assertEqual(State0, sys:get_state(QueryServer)),
+  ?assertEqual([], ets:tab2list(?S_INDEX)),
+
+  ?assertEqual(
+    [
+      {remove_query_client, [Ref1, Client1, id1]},
+      {remove_query_client, [Ref1, Client2, id1]},
+      {remove_query_client, [Ref3, Client1, id2]}
+    ],
+    worker_requests()
+  ),
+
+  exit(Client1, shutdown),
+  exit(Client2, shutdown),
+
+  ok.
+
+% A client leaves the query that still waits for its initial set, the others stay
+init_query_unsubscribe_test(_Config) ->
+
+  QueryServer = start_query_server(),
+  State0 = sys:get_state(QueryServer),
+
+  Client1 = spawn(fun()-> timer:sleep(infinity) end),
+  Client2 = spawn(fun()-> timer:sleep(infinity) end),
+
+  Conditions = {<<"f1">>,'=', value1},
+  Subscribe1 = #subscribe{
+    id = id1,
+    client = Client1,
+    dbs = [db1],
+    read = fun maps:with/2,
+    deps = [<<"f1">>,<<"f2">>],
+    conditions = Conditions,
+    params = #{
+      stateless => false,
+      no_feedback => false
+    }
+  },
+  Subscribe2 = Subscribe1#subscribe{
+    client = Client2
+  },
+  Key = ?key(Subscribe1),
+  Index = expected_index(Conditions, [db1]),
+
+  ok = ecomet_subscription_query:subscribe(Subscribe1),
+  Init = init_process(Conditions),
+  ok = ecomet_subscription_query:subscribe(Subscribe2),
+
+  %---------------The first client leaves----------------------------
+  ecomet_subscription_query:unsubscribe( Client1, id1 ),
+
+  State1 = sys:get_state(QueryServer),
+  ?LOGDEBUG("State1 ~p",[State1]),
+
+  #state{
+    queries = Queries1,
+    key2ref = KeyRef1,
+    clients = Clients1
+  } = State1,
+
+  #{Key := Ref} = KeyRef1,
+
+  ?assertEqual(
+    #{
+      Ref => #init_query{
+        key = Key,
+        index = Index,
+        conditions = Conditions,
+        subs = #{
+          {Client2, id1} => Subscribe2
+        },
+        pid = Init
+      }
+    },
+    Queries1
+  ),
+
+  #{
+    Client2 := #client{
+      monitor_ref = Client2MRef
+    }
+  } = Clients1,
+  ?assertEqual(
+    #{
+      Client2 => #client{
+        monitor_ref = Client2MRef,
+        subs = #{
+          id1 => Ref
+        }
+      }
+    },
+    Clients1
+  ),
+
+  {monitors, Monitors1} = erlang:process_info(QueryServer, monitors),
+  ?assertEqual(false, lists:member({process,Client1}, Monitors1)),
+  ?assertEqual(true, lists:member({process,Client2}, Monitors1)),
+
+  % The query still waits for the initial set
+  ?assertEqual(true, is_process_alive(Init)),
+  assert_indexes_present(Index, Ref),
+
+  % The workers don't know the subscription, there is nothing to remove from them
+  ?assertEqual([], worker_requests()),
+
+  %---------------The query is started for the second client only----------------------------
+  InitSet = release(Init),
+
+  State2 = sys:get_state(QueryServer),
+  ?LOGDEBUG("State2 ~p",[State2]),
+
+  ?assertEqual(
+    State1#state{
+      queries = #{
+        Ref => #query{
+          key = Key,
+          count = 1,
+          index = Index
+        }
+      }
+    },
+    State2
+  ),
+
+  ?assertEqual(
+    [
+      {init_query, [Ref, Subscribe2, InitSet]}
+    ],
+    worker_requests()
+  ),
+
+  %---------------The second client leaves the started query----------------------------
+  ecomet_subscription_query:unsubscribe( Client2, id1 ),
+
+  ?assertEqual(State0, sys:get_state(QueryServer)),
+  ?assertEqual([], ets:tab2list(?S_INDEX)),
+
+  ?assertEqual(
+    [
+      {remove_query_client, [Ref, Client2, id1]}
+    ],
+    worker_requests()
+  ),
+
+  exit(Client1, shutdown),
+  exit(Client2, shutdown),
+
+  ok.
+
+% The last client leaves the query that still waits for its initial set
+init_query_cancel_test(_Config) ->
+
+  QueryServer = start_query_server(),
+  State0 = sys:get_state(QueryServer),
+
+  Client = spawn(fun()-> timer:sleep(infinity) end),
+
+  Conditions = {<<"f1">>,'=', value1},
+  Subscribe = #subscribe{
+    id = id1,
+    client = Client,
+    dbs = [db1],
+    read = fun maps:with/2,
+    deps = [<<"f1">>,<<"f2">>],
+    conditions = Conditions,
+    params = #{
+      stateless => false,
+      no_feedback => false
+    }
+  },
+  Key = ?key(Subscribe),
+  Index = expected_index(Conditions, [db1]),
+  Log = #{
+    action => create,
+    db => db1,
+    tags => (hd(Index))#index.'&'
+  },
+
+  ok = ecomet_subscription_query:subscribe(Subscribe),
+  Init = init_process(Conditions),
+  [Ref] = ecomet_subscription_query:find(Log),
+
+  %---------------The query is cancelled----------------------------
+  InitMRef = erlang:monitor(process, Init),
+  ecomet_subscription_query:unsubscribe( Client, id1 ),
+
+  ?assertEqual(State0, sys:get_state(QueryServer)),
+
+  {monitors, Monitors1} = erlang:process_info(QueryServer, monitors),
+  ?assertEqual(false, lists:member({process,Client}, Monitors1)),
+
+  % The workers can't find the query anymore
+  ?assertEqual([], ets:tab2list(?S_INDEX)),
+  assert_find_refs(Log, []),
+
+  % The initial set is not needed, the query server stays alive without the init process
+  receive
+    {'DOWN', InitMRef, process, Init, InitReason}->
+      ?assertEqual(killed, InitReason)
+  after
+    1000->
+      error(init_process_is_not_killed)
+  end,
+  ?assertEqual(QueryServer, whereis(ecomet_subscription_query)),
+
+  % The workers drop the objects they keep for the query
+  ?assertEqual(
+    [
+      {cancel_query, [Ref]}
+    ],
+    worker_requests()
+  ),
+
+  %---------------The late initial set is ignored----------------------------
+  % The init process could send the set just before it was killed
+  gen_server:cast(QueryServer, {init_query, Ref, #{}}),
+
+  ?assertEqual(State0, sys:get_state(QueryServer)),
+  ?assertEqual([], worker_requests()),
+
+  %---------------The same query is subscribed again----------------------------
+  ok = ecomet_subscription_query:subscribe(Subscribe),
+  Init2 = init_process(Conditions),
+  [Ref2] = ecomet_subscription_query:find(Log),
+  ?assertNotEqual(Ref, Ref2),
+
+  InitSet2 = release(Init2),
+
+  #state{
+    queries = Queries2,
+    key2ref = KeyRef2
+  } = sys:get_state(QueryServer),
+
+  ?assertEqual(
+    #{Key => Ref2},
+    KeyRef2
+  ),
+  ?assertEqual(
+    #{
+      Ref2 => #query{
+        key = Key,
+        count = 1,
+        index = Index
+      }
+    },
+    Queries2
+  ),
+
+  ?assertEqual(
+    [
+      {init_query, [Ref2, Subscribe, InitSet2]}
+    ],
+    worker_requests()
+  ),
+
+  ecomet_subscription_query:unsubscribe( Client, id1 ),
+
+  ?assertEqual(State0, sys:get_state(QueryServer)),
+  ?assertEqual([], ets:tab2list(?S_INDEX)),
+
+  ?assertEqual(
+    [
+      {remove_query_client, [Ref2, Client, id1]}
+    ],
+    worker_requests()
+  ),
+
+  exit(Client, shutdown),
+
+  ok.
+
+% A client dies when its queries still wait for the initial sets
+init_query_client_down_test(_Config) ->
+
+  QueryServer = start_query_server(),
+  State0 = sys:get_state(QueryServer),
+
+  Client1 = spawn(fun()-> timer:sleep(infinity) end),
+  Client2 = spawn(fun()-> timer:sleep(infinity) end),
+
+  % Only Client1 is subscribed to the first query
+  Conditions1 = {<<"f1">>,'=', value1},
+  Subscribe1 = #subscribe{
+    id = id1,
+    client = Client1,
+    dbs = [db1],
+    read = fun maps:with/2,
+    deps = [<<"f1">>,<<"f2">>],
+    conditions = Conditions1,
+    params = #{
+      stateless => false,
+      no_feedback => false
+    }
+  },
+  Key1 = ?key(Subscribe1),
+
+  % Both clients are subscribed to the second query
+  Conditions2 = {<<"f2">>,'=', value2},
+  Subscribe2 = Subscribe1#subscribe{
+    id = id2,
+    conditions = Conditions2
+  },
+  Subscribe3 = Subscribe2#subscribe{
+    id = id1,
+    client = Client2
+  },
+  Key2 = ?key(Subscribe2),
+  Index2 = expected_index(Conditions2, [db1]),
+
+  ok = ecomet_subscription_query:subscribe(Subscribe1),
+  Init1 = init_process(Conditions1),
+  ok = ecomet_subscription_query:subscribe(Subscribe2),
+  Init2 = init_process(Conditions2),
+  ok = ecomet_subscription_query:subscribe(Subscribe3),
+
+  #state{
+    key2ref = #{
+      Key1 := Ref1,
+      Key2 := Ref2
+    }
+  } = sys:get_state(QueryServer),
+
+  %---------------Kill client1----------------------------
+  Init1MRef = erlang:monitor(process, Init1),
+  exit(Client1, shutdown),
+
+  % The first query has no clients, it is cancelled
+  receive
+    {'DOWN', Init1MRef, process, Init1, Init1Reason}->
+      ?assertEqual(killed, Init1Reason)
+  after
+    1000->
+      error(init_process_is_not_killed)
+  end,
+
+  State1 = sys:get_state(QueryServer),
+  ?LOGDEBUG("State1 ~p",[State1]),
+
+  #state{
+    queries = Queries1,
+    key2ref = KeyRef1,
+    clients = Clients1
+  } = State1,
+
+  ?assertEqual(
+    #{Key2 => Ref2},
+    KeyRef1
+  ),
+
+  % The second query still waits for the initial set with Client2
+  ?assertEqual(
+    #{
+      Ref2 => #init_query{
+        key = Key2,
+        index = Index2,
+        conditions = Conditions2,
+        subs = #{
+          {Client2, id1} => Subscribe3
+        },
+        pid = Init2
+      }
+    },
+    Queries1
+  ),
+  ?assertEqual(true, is_process_alive(Init2)),
+
+  #{
+    Client2 := #client{
+      monitor_ref = Client2MRef
+    }
+  } = Clients1,
+  ?assertEqual(
+    #{
+      Client2 => #client{
+        monitor_ref = Client2MRef,
+        subs = #{
+          id1 => Ref2
+        }
+      }
+    },
+    Clients1
+  ),
+
+  {monitors, Monitors1} = erlang:process_info(QueryServer, monitors),
+  ?assertEqual(false, lists:member({process,Client1}, Monitors1)),
+  ?assertEqual(true, lists:member({process,Client2}, Monitors1)),
+
+  assert_index_keys([Index2]),
+
+  ?assertEqual(
+    [
+      {cancel_query, [Ref1]}
+    ],
+    worker_requests()
+  ),
+
+  %---------------The second query is started for Client2----------------------------
+  InitSet2 = release(Init2),
+
+  ?assertEqual(
+    State1#state{
+      queries = #{
+        Ref2 => #query{
+          key = Key2,
+          count = 1,
+          index = Index2
+        }
+      }
+    },
+    sys:get_state(QueryServer)
+  ),
+
+  ?assertEqual(
+    [
+      {init_query, [Ref2, Subscribe3, InitSet2]}
+    ],
+    worker_requests()
+  ),
+
+  %---------------Kill client2----------------------------
+  exit(Client2, shutdown),
+  ok = meck:wait(ecomet_subscription_object, remove_query_client, [Ref2, Client2, id1], 1000),
+
+  ?assertEqual(State0, sys:get_state(QueryServer)),
+  ?assertEqual([], ets:tab2list(?S_INDEX)),
+
+  ?assertEqual(
+    [
+      {remove_query_client, [Ref2, Client2, id1]}
+    ],
+    worker_requests()
+  ),
+
+  %---------------The client is dead before its subscription reaches the query server------------
+  ok = ecomet_subscription_query:subscribe(Subscribe1),
+  ok = meck:wait(ecomet_subscription_object, cancel_query, '_', 1000),
+
+  ?assertEqual(State0, sys:get_state(QueryServer)),
+  ?assertEqual([], ets:tab2list(?S_INDEX)),
+
+  [
+    {cancel_query, [Ref3]}
+  ] = worker_requests(),
+  ?assertNotEqual(Ref1, Ref3),
+
+  {monitors, Monitors3} = erlang:process_info(QueryServer, monitors),
+  ?assertEqual(false, lists:member({process,Client1}, Monitors3)),
+
+  ok.
+
+%--------------------------------------------------------------
 % Mocking
 %--------------------------------------------------------------
 query_get(_DBs,_Fields, _Conditions)->
   ecomet_resultset:new().
+
+% The initial set of a query is not ready until the test case releases it
+mock_query_wait()->
+  Self = self(),
+  meck:new(ecomet_query, [passthrough]),
+  meck:expect(ecomet_query, system, fun(_DBs, rs, Conditions)->
+    Self ! {init_query, self(), Conditions},
+    receive
+      release -> ecomet_resultset:new()
+    end
+  end).
+
+% The test case controls the initial sets and sees the requests to the workers
+start_query_server()->
+  mock_query_wait(),
+  meck:new(ecomet_schema, [passthrough]),
+  meck:expect(ecomet_schema, get_db_tags, fun(_DB)->[] end),
+  meck:new(ecomet_subscription_object, [passthrough]),
+  mock_schema_subscribe(),
+
+  {ok, _} = ecomet_subscription_sup:start_link(),
+  whereis(ecomet_subscription_query).
+
+% The process that prepares the initial set of the query
+init_process(Conditions)->
+  receive
+    {init_query, PID, Conditions}->
+      PID
+  after
+    1000->
+      error({init_process_is_not_started, Conditions})
+  end.
+
+% Let the query get its initial set. The process that prepares the set groups it by the workers
+release(Init)->
+  MRef = erlang:monitor(process, Init),
+  Init ! release,
+  receive
+    {'DOWN', MRef, process, Init, _}->
+      ok
+  end,
+  [{Init, {ecomet_subscription_object, group_by_workers, [_Set]}, InitSet}] =
+    meck:history(ecomet_subscription_object, Init),
+  InitSet.
+
+% The requests that the query server has sent to the workers since the previous check
+worker_requests()->
+  QueryServer = whereis(ecomet_subscription_query),
+  Requests = [
+    {Request, Args}
+    || {_PID, {_Module, Request, Args}, _Result} <- meck:history(ecomet_subscription_object, QueryServer)
+  ],
+  meck:reset(ecomet_subscription_object),
+  Requests.
+
+% The initial set of a query is prepared in a separate process,
+% the query is started when the query server gets the set
+wait_queries()->
+  #state{
+    queries = Queries
+  } = sys:get_state(ecomet_subscription_query),
+  case [PID || #init_query{pid = PID} <- maps:values(Queries)] of
+    []->
+      ok;
+    InitProcesses->
+      [ begin
+          MRef = erlang:monitor(process, PID),
+          receive
+            {'DOWN', MRef, process, PID, _}->
+              ok
+          end
+        end || PID <- InitProcesses ],
+      wait_queries()
+  end.
 
 mock_schema_subscribe()->
   catch meck:unload(zaya),
