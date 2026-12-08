@@ -489,10 +489,10 @@ object_subscribe_test(Config) ->
         clients = #{
           Client1 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           }
         },
-        queries = [],
+        queries = #{},
         fields = #{
           <<"f1">> => <<"object1 f1 value">>,
           <<"f2">> => <<"object1 f2 value">>
@@ -572,14 +572,14 @@ object_subscribe_test(Config) ->
         clients = #{
           Client1 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           },
           Client2 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           }
         },
-        queries = [],
+        queries = #{},
         fields = #{
           <<".object">> => ecomet_object:construct(O),  % Because last has formatter
           <<"f1">> => <<"object1 f1 value">>,
@@ -670,14 +670,14 @@ object_subscribe_test(Config) ->
         clients = #{
           Client1 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           },
           Client2 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1,id2])
+            subs = #{id1 => true, id2 => true}
           }
         },
-        queries = [],
+        queries = #{},
         fields = #{
           <<".object">> => ecomet_object:construct(O),
           <<"f1">> => <<"object1 f1 value">>,
@@ -768,14 +768,14 @@ object_subscribe_test(Config) ->
         clients = #{
           Client1 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           },
           Client2 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1,id2])
+            subs = #{id1 => true, id2 => true}
           }
         },
-        queries = [],
+        queries = #{},
         fields = #{
           <<".object">> => ecomet_object:construct(O),
           <<"f1">> => <<"object1 f1 value">>,
@@ -818,14 +818,14 @@ object_subscribe_test(Config) ->
         clients = #{
           Client1 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           },
           Client2 => #o_client{
             access = true,
-            subs = ordsets:from_list([id2])
+            subs = #{id2 => true}
           }
         },
-        queries = [],
+        queries = #{},
         fields = #{
           <<"f1">> => <<"object1 f1 value">>,
           <<"f2">> => <<"object1 f2 value">>,
@@ -893,10 +893,10 @@ object_subscribe_test(Config) ->
         clients = #{
           Client2 => #o_client{
             access = true,
-            subs = ordsets:from_list([id2])
+            subs = #{id2 => true}
           }
         },
-        queries = [],
+        queries = #{},
         fields = #{
           <<"f1">> => <<"object1 f1 value">>,
           <<"f3">> => 2
@@ -1267,10 +1267,10 @@ object_delete_test(Config)->
         clients = #{
           Client1 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           }
         },
-        queries = [],
+        queries = #{},
         fields = #{
           <<"f1">> => <<"object_delete_test f1 value">>,
           <<"f2">> => <<"object_delete_test f2 value">>
@@ -1418,14 +1418,14 @@ object_update_rights_test(Config)->
         clients = #{
           Client1 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           },
           Client2 => #o_client{
             access = false,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           }
         },
-        queries = [],
+        queries = #{},
         fields = #{
           <<"f1">> => <<"f1 value">>,
           <<"f2">> => <<"f2 value">>
@@ -1475,14 +1475,14 @@ object_update_rights_test(Config)->
         clients = #{
           Client1 => #o_client{
             access = false,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           },
           Client2 => #o_client{
             access = false,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           }
         },
-        queries = [],
+        queries = #{},
         fields = #{
           <<"f1">> => <<"f1 value 2">>,
           <<"f2">> => <<"f2 value">>
@@ -1535,14 +1535,14 @@ object_update_rights_test(Config)->
         clients = #{
           Client1 => #o_client{
             access = false,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           },
           Client2 => #o_client{
             access = true,
-            subs = ordsets:from_list([id1])
+            subs = #{id1 => true}
           }
         },
-        queries = [],
+        queries = #{},
         fields = #{
           <<"f1">> => <<"f1 value 2">>,
           <<"f2">> => <<"f2 value 2">>
@@ -1650,11 +1650,11 @@ object_update_rights_logout_test(Config)->
     #{
       Client1 => #o_client{
         access = false,
-        subs = [id1]
+        subs = #{id1 => true}
       },
       Client2 => #o_client{
         access = true,
-        subs = [id1]
+        subs = #{id1 => true}
       }
     },
     ObjectClients
@@ -1897,7 +1897,7 @@ query_subscribe_test(Config)->
     #object{
       instance = ecomet_object:construct(O1),
       clients = #{},
-      queries = [Q1_ref],
+      queries = #{Q1_ref => true},
       fields = #{
         <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
@@ -1930,7 +1930,7 @@ query_subscribe_test(Config)->
     #object{
       instance = ecomet_object:construct(O2),
       clients = #{},
-      queries = [Q2_ref],
+      queries = #{Q2_ref => true},
       fields = #{
         <<".readgroups">> => none,
         <<"f2">> => <<"f2 value">>,
@@ -1987,7 +1987,7 @@ query_subscribe_test(Config)->
     #object{
       instance = ecomet_object:construct(O3),
       clients = #{},
-      queries = [Q1_ref],
+      queries = #{Q1_ref => true},
       fields = #{
         <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
@@ -2075,7 +2075,7 @@ query_subscribe_test(Config)->
     #object{
       instance = ecomet_object:construct(O1),
       clients = #{},
-      queries = [Q2_ref],
+      queries = #{Q2_ref => true},
       fields = #{
         <<".readgroups">> => none,
         <<"f2">> => <<"f2 value">>,
@@ -2350,7 +2350,7 @@ query_additive_membership_test(Config)->
   #object{
     queries = ObjectQueries1
   } = maps:get(O, Objects1),
-  ?assertEqual(1, length(ObjectQueries1)),
+  ?assertEqual(1, map_size(ObjectQueries1)),
 
   [Q1_ref] = [
     Ref || {Ref, #query{conditions = QueryConditions}} <- maps:to_list(Queries1),
@@ -2389,7 +2389,7 @@ query_additive_membership_test(Config)->
   } = maps:get(O, Objects2),
 
   ?assertEqual(
-    ordsets:from_list([Q1_ref, Q2_ref]),
+    #{Q1_ref => true, Q2_ref => true},
     ObjectQueries2
   ),
 
@@ -2553,7 +2553,7 @@ query_simultaneous_add_overlap_refcount_test(Config)->
   } = maps:get(O, Objects2),
 
   ?assertEqual(
-    ordsets:from_list([Q1_ref, Q2_ref]),
+    #{Q1_ref => true, Q2_ref => true},
     ObjectQueries2
   ),
   ?assertEqual(true, maps:is_key(<<".object">>, ObjectFields2)),
@@ -2593,7 +2593,7 @@ query_simultaneous_add_overlap_refcount_test(Config)->
   } = maps:get(O, Objects3),
 
   ?assertEqual(
-    ordsets:from_list([Q2_ref]),
+    #{Q2_ref => true},
     ObjectQueries3
   ),
   ?assertEqual(true, maps:is_key(<<".object">>, ObjectFields3)),
@@ -2922,7 +2922,7 @@ query_same_test(Config)->
     #object{
       instance = ecomet_object:construct(O1),
       clients = #{},
-      queries = [Q1_ref],
+      queries = #{Q1_ref => true},
       fields = #{
         <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
@@ -2983,7 +2983,7 @@ query_same_test(Config)->
     #object{
       instance = ecomet_object:construct(O1),
       clients = #{},
-      queries = [Q1_ref],
+      queries = #{Q1_ref => true},
       fields = #{
         <<".readgroups">> => none,
         <<"f1">> => <<"f1 value 2">>,
@@ -3145,10 +3145,10 @@ query_light_update_test(Config)->
       clients = #{
         Client1 => #o_client{
           access = true,
-          subs = [id1]
+          subs = #{id1 => true}
         }
       },
-      queries = [Q1_ref],
+      queries = #{Q1_ref => true},
       fields = #{
         <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
@@ -3201,10 +3201,10 @@ query_light_update_test(Config)->
       clients = #{
         Client1 => #o_client{
           access = true,
-          subs = [id1]
+          subs = #{id1 => true}
         }
       },
-      queries = [Q1_ref],
+      queries = #{Q1_ref => true},
       fields = #{
         <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
@@ -3262,10 +3262,10 @@ query_light_update_test(Config)->
       clients = #{
         Client1 => #o_client{
           access = true,
-          subs = [id1]
+          subs = #{id1 => true}
         }
       },
-      queries = [Q1_ref],
+      queries = #{Q1_ref => true},
       fields = #{
         <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
@@ -3400,7 +3400,7 @@ query_stateless_test(Config)->
     #object{
       instance = ecomet_object:construct(O1),
       clients = #{},
-      queries = [Q1_ref],
+      queries = #{Q1_ref => true},
       fields = #{
         <<".readgroups">> => none,
         <<"f4">> => <<"f4 value">>,
@@ -3745,7 +3745,7 @@ query_update_rights_test(Config)->
     #object{
       instance = ecomet_object:construct(O),
       clients = #{},
-      queries = [Q_ref],
+      queries = #{Q_ref => true},
       fields = #{
         <<".readgroups">> => [UG1],
         <<"f1">> => <<"f1 value">>,
@@ -3872,13 +3872,13 @@ query_update_rights_test(Config)->
 
   ?assertMatch(
     #object{
-      queries = [Q_ref],
+      queries = W_S3_ObjectQueries,
       fields = #{
         <<".readgroups">> := [],
         <<"f1">> := <<"f1 value 2">>,
         <<"f2">> := <<"f2 value">>
       }
-    },
+    } when W_S3_ObjectQueries =:= #{Q_ref => true},
     maps:get(O, W_S3_Objects)
   ),
 
@@ -4417,7 +4417,7 @@ query_update_rights_membership_test(Config)->
     #object{
       instance = ecomet_object:construct(O),
       clients = #{},
-      queries = [Q_ref],
+      queries = #{Q_ref => true},
       fields = #{
         <<".readgroups">> => [UG1],
         <<"f1">> => <<"f1 value 2">>
@@ -4530,7 +4530,7 @@ query_update_rights_multi_subscriptions_test(Config)->
     }
   } = sys:get_state(W),
 
-  ?assertEqual(2, length(ObjectQueries)),
+  ?assertEqual(2, map_size(ObjectQueries)),
   ?assertEqual(
     #{
       <<".readgroups">> => 2,
@@ -4768,7 +4768,7 @@ query_init_not_exists_test(Config)->
     }
   } = sys:get_state(whereis(?WORKER(O1))),
 
-  ?assertEqual([Q_ref], O1_Queries),
+  ?assertEqual(#{Q_ref => true}, O1_Queries),
   ?assertEqual(
     ecomet_resultset:add_oid(O1, ecomet_resultset:new()),
     O1_Set
@@ -5308,7 +5308,7 @@ query_wait_test(Config)->
       O1 => #object{
         instance = ecomet_object:construct(O1),
         clients = #{},
-        queries = [Q1_ref],
+        queries = #{Q1_ref => true},
         fields = #{
           <<".readgroups">> => [UG1],
           <<"f1">> => <<"f1 value">>,
@@ -5868,7 +5868,7 @@ verify_query_add_test(Config)->
       <<"f2">> := <<"verify query add f2">>
     }
   } = maps:get(O, Objects1),
-  ?assertEqual(true, ordsets:is_element(QueryRef, ObjectQueries)),
+  ?assertEqual(true, maps:is_key(QueryRef, ObjectQueries)),
 
   exit(Client, stop),
   timer:sleep(100),

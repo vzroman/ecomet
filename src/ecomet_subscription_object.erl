@@ -823,7 +823,7 @@ init_new_object(OID, FieldCounts, UpdateFields)->
     fields = Fields,
     fields_ref = FieldsRef,
     clients = #{},
-    queries = ordsets:new()
+    queries = #{}
   }.
 
 remove_object_subscription(
@@ -997,7 +997,9 @@ add_object_client_sub(
   } = maps:get(ClientID, ObjectClients0),
 
   %-----------Add subscription to the existing client------------
-  Subs = ordsets:add_element(SubsID, Subs0),
+  Subs = Subs0#{
+    SubsID => true
+  },
   Client = Client0#o_client{
     subs = Subs
   },
@@ -1022,7 +1024,9 @@ init_object_client(
   Access = check_access(UG, RG),
   Client = #o_client{
     access = Access,
-    subs = ordsets:from_list([SubsID])
+    subs = #{
+      SubsID => true
+    }
   },
 
   Clients = Clients0#{
@@ -1044,9 +1048,9 @@ remove_object_client(
     subs = Subs0
   } = maps:get(ClientID, Clients0),
 
-  Subs = ordsets:del_element(SubsID, Subs0),
+  Subs = maps:remove(SubsID, Subs0),
   Clients =
-    case ordsets:size(Subs) of
+    case map_size(Subs) of
       0 ->
         maps:remove(ClientID, Clients0);
       _->
@@ -1328,7 +1332,9 @@ add_query_to_object(
       queries = Queries0
     }
 )->
-  Queries = ordsets:add_element(Ref, Queries0),
+  Queries = Queries0#{
+    Ref => true
+  },
   Object0#object{
     queries = Queries
   }.
@@ -1339,7 +1345,7 @@ remove_query_from_object(
       queries = Queries0
     }
 )->
-  Queries = ordsets:del_element(Ref, Queries0),
+  Queries = maps:remove(Ref, Queries0),
   Object0#object{
     queries = Queries
   }.
@@ -1364,7 +1370,7 @@ has_clients(#object{
   clients = Clients,
   queries = Queries
 })->
-  map_size(Clients) > 0 orelse (not ordsets:is_empty(Queries));
+  map_size(Clients) > 0 orelse map_size(Queries) > 0;
 
 has_clients(#query{
   clients = Clients
@@ -1426,7 +1432,7 @@ notify(
   },
 
   LogCreate = Log#{ action => create },
-  queries_notify(maps:keys(Add), LogCreate, State),
+  queries_notify(Add, LogCreate, State),
 
   State;
 
@@ -1451,7 +1457,7 @@ notify(
   } = check_queries(OID, Fields, Queries0, QueriesToCheck),
 
   LogDelete = Log#{ action => delete },
-  queries_notify(maps:keys(Del), LogDelete, State0),
+  queries_notify(Del, LogDelete, State0),
 
   Queries1 = maps:merge(Queries0, Del),
   Objects1 = remove_queries_from_object(Del, OID, Objects0),
@@ -1489,7 +1495,7 @@ notify(
   },
 
   LogCreate = Log#{ action => create },
-  queries_notify(maps:keys(Add), LogCreate, State),
+  queries_notify(Add, LogCreate, State),
 
   State;
 
@@ -1612,7 +1618,7 @@ notify_update(
                  subs_fields = SubsFields,
                  read = Read
                })
-             end || SubsID <- ClientObjectSubs];
+             end || SubsID := _ <- ClientObjectSubs];
           true ->
             ignore
         end,
@@ -1642,7 +1648,7 @@ notify_update(
 
   %--------Notify Query Clients--------------------------
   if
-    length(ObjectQueries) > 0 ->
+    map_size(ObjectQueries) > 0 ->
       RG0 = maps:get(<<".readgroups">>, Fields0),
       [ begin
           #query{
@@ -1689,7 +1695,7 @@ notify_update(
             end,
             QueryClients
           )
-        end || Ref <- ObjectQueries];
+        end || Ref := _ <- ObjectQueries];
     true ->
       ignore
   end,
@@ -1791,7 +1797,7 @@ clients_notify(
                subs_fields = SubsFields,
                read = Read
              })
-           end || SubsID <- ClientObjectSubs],
+           end || SubsID := _ <- ClientObjectSubs],
           ok;
         true ->
           ignore
@@ -1844,6 +1850,7 @@ send_notification(#notification{
   ok.
 
 
+% NotifyQueries is a map keyed by query refs, the values are ignored
 queries_notify(
     NotifyQueries,
     Log = #{
@@ -1855,7 +1862,7 @@ queries_notify(
       objects = Objects,
       queries = Queries
     }
-) when length(NotifyQueries) > 0->
+) when map_size(NotifyQueries) > 0->
 
   case maps:get(OID, Objects, undefined) of
     #object{
@@ -1915,7 +1922,7 @@ queries_notify(
             end,
             Clients
           )
-        end || Ref <- NotifyQueries];
+        end || Ref := _ <- NotifyQueries];
     _->
       ignore
   end,
@@ -1996,11 +2003,19 @@ add_queries_to_object(
         init_new_object(OID, FieldCounts, UpdateFields)
     end,
 
-  Object = Object0#object{
-    queries = ordsets:union(
+  ObjectQueries =
+    maps:fold(
+      fun(Ref, _Query, Acc)->
+        Acc#{
+          Ref => true
+        }
+      end,
       Object0#object.queries,
-      ordsets:from_list(maps:keys(AddQueries))
-    )
+      AddQueries
+    ),
+
+  Object = Object0#object{
+    queries = ObjectQueries
   },
 
   Objects0#{
@@ -2032,9 +2047,9 @@ remove_queries_from_object(
         ),
       Object1 = remove_fields(FieldCounts, Object0),
       Object = Object1#object{
-        queries = ordsets:subtract(
-          Object1#object.queries,
-          ordsets:from_list(maps:keys(RemoveQueries))
+        queries = maps:without(
+          maps:keys(RemoveQueries),
+          Object1#object.queries
         )
       },
       case has_clients(Object) of
@@ -2068,8 +2083,8 @@ delete_object_from_queries(
   OID = ecomet_object:get_oid(Instance),
 
   Queries =
-    lists:foldl(
-      fun(Q, Acc)->
+    maps:fold(
+      fun(Q, _, Acc)->
         Query0 = #query{
           set = Set0
         } = maps:get(Q, Acc),
@@ -2103,7 +2118,7 @@ delete_object_from_clients(
         },
         Acc
     )->
-      remove_client_subs(ClientID, Subs, Acc)
+      remove_client_subs(ClientID, maps:keys(Subs), Acc)
     end,
     State0,
     ObjectClients
@@ -2215,7 +2230,7 @@ verify_query_add_oid(
     },
     ?LOGDEBUG("subscription object verification add object ~p to query ~p",[OID,Ref]),
     queries_notify(
-      [Ref],
+      #{Ref => true},
       #{
         oid => OID,
         self => undefined,
@@ -2254,7 +2269,7 @@ verify_query_delete_oid(
   try
     Query0 = #query{set = Set0} = maps:get(Ref, Queries0),
     queries_notify(
-      [Ref],
+      #{Ref => true},
       #{oid => OID, self => undefined, action => delete},
       State0
     ),
