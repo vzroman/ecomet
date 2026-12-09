@@ -218,11 +218,12 @@ subscribe(ID,DBs,Fields,Conditions,InParams)->
   },InParams),
 
   case ecomet_user:get_user_rights( Client ) of
-    {ok, _UG} ->
+    {ok, UG} ->
       {Deps, Read} = compile_subscribe_read(Fields,Formatter),
       init_subscription(#subscribe{
         id = ID,
         client = Client,
+        rights = UG,
         dbs = DBs,
         read = Read,
         deps = Deps,

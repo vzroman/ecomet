@@ -33,6 +33,7 @@
 -record(subscribe,{
   id,
   client,
+  rights,
   dbs,
   read,
   deps,

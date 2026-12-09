@@ -35,14 +35,22 @@
   query_simultaneous_add_overlap_refcount_test/1,
   query_multi_subscriptions_per_client_test/1,
   query_same_test/1,
+  query_add_remove_client_test/1,
   query_light_update_test/1,
+  query_update_not_cached_test/1,
+  query_delete_test/1,
   query_stateless_test/1,
   query_no_feedback_test/1,
   query_update_rights_test/1,
   query_update_rights_keep_access_test/1,
   query_rights_test/1,
+  query_rights_read_error_test/1,
   query_update_rights_membership_test/1,
   query_update_rights_multi_subscriptions_test/1,
+  query_update_rights_object_subscription_test/1,
+  query_lifecycle_test/1,
+  query_client_down_wait_test/1,
+  query_memory_test/1,
   query_group_by_workers_test/1,
   query_init_not_exists_test/1,
   query_async_init_test/1,
@@ -50,6 +58,7 @@
   query_wait_test/1,
   verify_object_update_test/1,
   verify_object_delete_test/1,
+  verify_object_rights_test/1,
   verify_query_add_test/1,
   verify_query_delete_test/1,
   verify_query_rights_test/1,
@@ -65,7 +74,6 @@
 -record(object,{
   instance,
   clients,
-  queries,
   fields,
   fields_ref
 }).
@@ -93,18 +101,13 @@
 
 -record(client,{
   monitor,
+  rights,
   subs
 }).
 
 -record(o_client,{
   access,
   subs
-}).
-
--record(q_client,{
-  no_feedback,
-  read,
-  rights
 }).
 
 -record(o_sub,{
@@ -114,17 +117,11 @@
   oid
 }).
 
--record(notification,{
-  oid,
-  client_id,
-  subs_id,
-  actor,
-  action,
-  no_feedback,
-  updates,
-  subs_fields,
+-record(q_sub,{
+  fields,
   read,
-  fields
+  no_feedback,
+  query
 }).
 
 
@@ -159,14 +156,22 @@ groups()->
         query_simultaneous_add_overlap_refcount_test,
         query_multi_subscriptions_per_client_test,
         query_same_test,
+        query_add_remove_client_test,
         query_light_update_test,
+        query_update_not_cached_test,
+        query_delete_test,
         query_stateless_test,
         query_no_feedback_test,
         query_update_rights_test,
         query_update_rights_keep_access_test,
         query_rights_test,
+        query_rights_read_error_test,
         query_update_rights_membership_test,
         query_update_rights_multi_subscriptions_test,
+        query_update_rights_object_subscription_test,
+        query_lifecycle_test,
+        query_client_down_wait_test,
+        query_memory_test,
         query_group_by_workers_test,
         query_init_not_exists_test,
         query_async_init_test,
@@ -179,6 +184,7 @@ groups()->
       [
         verify_object_update_test,
         verify_object_delete_test,
+        verify_object_rights_test,
         verify_query_add_test,
         verify_query_delete_test,
         verify_query_rights_test,
@@ -312,6 +318,8 @@ init_per_testcase(_,Config)->
 
 end_per_testcase(_,_Config)->
   catch meck:unload(),
+  % A failed case must not leave the query server suspended
+  catch sys:resume(ecomet_subscription_query),
   ok.
 
 %--------------------------------------------------------------
@@ -333,6 +341,7 @@ not_exists_test(_Config)->
   Subscribe0 = #subscribe{
     id = id1,
     client = Self,
+    rights = is_admin,
     dbs = [root],
     read = fun maps:with/2,
     deps = [<<"f1">>,<<"f2">>],
@@ -451,6 +460,7 @@ object_subscribe_test(Config) ->
   Subscribe1 = #subscribe{
     id = id1,
     client = Client1,
+    rights = is_admin,
     dbs = [db1],
     read = ReadF1F2,
     deps = F1_F2,
@@ -492,7 +502,6 @@ object_subscribe_test(Config) ->
             subs = #{id1 => true}
           }
         },
-        queries = #{},
         fields = #{
           <<"f1">> => <<"object1 f1 value">>,
           <<"f2">> => <<"object1 f2 value">>
@@ -516,6 +525,7 @@ object_subscribe_test(Config) ->
     #{
       Client1 => #client{
         monitor = W1_S1_C1_MRef,
+        rights = is_admin,
         subs = #{
           id1 => #o_sub{
             fields = F1_F2,
@@ -579,7 +589,6 @@ object_subscribe_test(Config) ->
             subs = #{id1 => true}
           }
         },
-        queries = #{},
         fields = #{
           <<".object">> => ecomet_object:construct(O),  % Because last has formatter
           <<"f1">> => <<"object1 f1 value">>,
@@ -607,6 +616,7 @@ object_subscribe_test(Config) ->
     #{
       Client1 => #client{
         monitor = W1_S1_C1_MRef,
+        rights = is_admin,
         subs = #{
           id1 => #o_sub{
             fields = F1_F2,
@@ -618,6 +628,7 @@ object_subscribe_test(Config) ->
       },
       Client2 => #client{
         monitor = W1_S2_C2_MRef,
+        rights = is_admin,
         subs = #{
           id1 => #o_sub{
             fields = F2_F3,
@@ -677,7 +688,6 @@ object_subscribe_test(Config) ->
             subs = #{id1 => true, id2 => true}
           }
         },
-        queries = #{},
         fields = #{
           <<".object">> => ecomet_object:construct(O),
           <<"f1">> => <<"object1 f1 value">>,
@@ -699,6 +709,7 @@ object_subscribe_test(Config) ->
     #{
       Client1 => #client{
         monitor = W1_S1_C1_MRef,
+        rights = is_admin,
         subs = #{
           id1 => #o_sub{
             fields = F1_F2,
@@ -710,6 +721,7 @@ object_subscribe_test(Config) ->
       },
       Client2 => #client{
         monitor = W1_S2_C2_MRef,
+        rights = is_admin,
         subs = #{
           id1 => #o_sub{
             fields = F2_F3,
@@ -775,7 +787,6 @@ object_subscribe_test(Config) ->
             subs = #{id1 => true, id2 => true}
           }
         },
-        queries = #{},
         fields = #{
           <<".object">> => ecomet_object:construct(O),
           <<"f1">> => <<"object1 f1 value">>,
@@ -825,7 +836,6 @@ object_subscribe_test(Config) ->
             subs = #{id2 => true}
           }
         },
-        queries = #{},
         fields = #{
           <<"f1">> => <<"object1 f1 value">>,
           <<"f2">> => <<"object1 f2 value">>,
@@ -845,6 +855,7 @@ object_subscribe_test(Config) ->
     #{
       Client1 => #client{
         monitor = W1_S1_C1_MRef,
+        rights = is_admin,
         subs = #{
           id1 => #o_sub{
             fields = F1_F2,
@@ -856,6 +867,7 @@ object_subscribe_test(Config) ->
       },
       Client2 => #client{
         monitor = W1_S2_C2_MRef,
+        rights = is_admin,
         subs = #{
           id2 => #o_sub{
             fields = F1_F3,
@@ -896,7 +908,6 @@ object_subscribe_test(Config) ->
             subs = #{id2 => true}
           }
         },
-        queries = #{},
         fields = #{
           <<"f1">> => <<"object1 f1 value">>,
           <<"f3">> => 2
@@ -914,6 +925,7 @@ object_subscribe_test(Config) ->
     #{
       Client2 => #client{
         monitor = W1_S2_C2_MRef,
+        rights = is_admin,
         subs = #{
           id2 => #o_sub{
             fields = F1_F3,
@@ -1270,7 +1282,6 @@ object_delete_test(Config)->
             subs = #{id1 => true}
           }
         },
-        queries = #{},
         fields = #{
           <<"f1">> => <<"object_delete_test f1 value">>,
           <<"f2">> => <<"object_delete_test f2 value">>
@@ -1425,7 +1436,6 @@ object_update_rights_test(Config)->
             subs = #{id1 => true}
           }
         },
-        queries = #{},
         fields = #{
           <<"f1">> => <<"f1 value">>,
           <<"f2">> => <<"f2 value">>
@@ -1482,7 +1492,6 @@ object_update_rights_test(Config)->
             subs = #{id1 => true}
           }
         },
-        queries = #{},
         fields = #{
           <<"f1">> => <<"f1 value 2">>,
           <<"f2">> => <<"f2 value">>
@@ -1542,7 +1551,6 @@ object_update_rights_test(Config)->
             subs = #{id1 => true}
           }
         },
-        queries = #{},
         fields = #{
           <<"f1">> => <<"f1 value 2">>,
           <<"f2">> => <<"f2 value 2">>
@@ -1562,13 +1570,15 @@ object_update_rights_test(Config)->
 
   ok.
 
-% The client that has lost its user context is treated as a client without rights.
-% It must not break the notifications for the other clients
+% The rights of a client are fixed for the life of its process. The worker takes them
+% from the first subscription of the client and doesn't ask for them again.
+% The client that has lost its user context keeps the access to the object
 object_update_rights_logout_test(Config)->
   P1 = ?GET(p1,Config),
 
   UG1 = ?GET(ug1,Config),
   UG2 = ?GET(ug2,Config),
+  U1 = ?GET(u1,Config),
   U2 = ?GET(u2,Config),
 
   ecomet:dirty_login(<<"system">>),
@@ -1621,14 +1631,15 @@ object_update_rights_logout_test(Config)->
   ok = client_run(Client1, fun()-> ecomet_user:logout() end),
   ?assertEqual({error, user_undefined}, ecomet_user:get_user_rights(Client1)),
 
-  % Client1 is still a member of the read groups but it's not logged in any more
+  % Client1 is not logged in any more but the worker checks it by the rights it has
+  % subscribed with, by them it's still a member of the read groups
   ecomet:edit_object(ecomet:open(O),#{
     <<".readgroups">> => [UG1, UG2, U2],
     <<"f1">> => <<"f1 value 2">>
   }),
 
   ?assertEqual(
-    [?SUBSCRIPTION(id1, delete, O, #{})],
+    [?SUBSCRIPTION(id1, update, O, #{ <<"f1">> => <<"f1 value 2">> })],
     client_messages(Client1)
   ),
 
@@ -1643,13 +1654,21 @@ object_update_rights_logout_test(Config)->
         clients = ObjectClients,
         fields = ObjectFields
       }
+    },
+    clients = #{
+      Client1 := #client{
+        rights = Rights1
+      }
     }
   } = sys:get_state(W),
+
+  % The logout has not changed the rights of the client in the worker
+  ?assertEqual(ordsets:from_list([U1, UG1]), Rights1),
 
   ?assertEqual(
     #{
       Client1 => #o_client{
-        access = false,
+        access = true,
         subs = #{id1 => true}
       },
       Client2 => #o_client{
@@ -1809,6 +1828,7 @@ query_subscribe_test(Config)->
       S = sys:get_state(W),
       ?LOGDEBUG("worker ~p State1 ~p",[N,S]),
       #state{
+        clients = Clients,
         queries = Queries
       } = S,
 
@@ -1822,11 +1842,7 @@ query_subscribe_test(Config)->
           fields = [<<"f1">>, <<"f2">>],
           clients = #{
             Client1 := #{
-              id1 := #q_client{
-                no_feedback = false,
-                read = _,
-                rights = is_admin
-              }
+              id1 := true
             }
           },
           set = Q1_Set
@@ -1840,16 +1856,42 @@ query_subscribe_test(Config)->
           fields = [<<"f2">>, <<"f3">>],
           clients = #{
             Client2 := #{
-              id1 := #q_client{
-                no_feedback = false,
-                read = _,
-                rights = is_admin
-              }
+              id1 := true
             }
           },
           set = Q2_Set
         }
       } = Queries,
+
+      % Every worker keeps the clients of the queries even if it has no objects for them
+      #{
+        Client1 := #client{
+          rights = is_admin,
+          subs = #{
+            id1 := #q_sub{
+              fields = [<<"f1">>, <<"f2">>],
+              read = _,
+              no_feedback = false,
+              query = Q1_ref
+            }
+          }
+        },
+        Client2 := #client{
+          rights = is_admin,
+          subs = #{
+            id1 := #q_sub{
+              fields = [<<"f2">>, <<"f3">>],
+              read = _,
+              no_feedback = false,
+              query = Q2_ref
+            }
+          }
+        }
+      } = Clients,
+
+      {monitors, Monitors} = erlang:process_info(W, monitors),
+      ?assertEqual(true, lists:member({process,Client1}, Monitors)),
+      ?assertEqual(true, lists:member({process,Client2}, Monitors)),
 
       if
         W =:= W1 ->
@@ -1888,23 +1930,71 @@ query_subscribe_test(Config)->
     queries = _W1_S1_Queries
   } = W1_State1,
 
+  #{
+    Client1 := #client{
+      monitor = W1_S1_C1_MRef,
+      subs = #{
+        id1 := #q_sub{
+          read = W1_S1_C1_Read
+        }
+      }
+    },
+    Client2 := #client{
+      monitor = W1_S1_C2_MRef,
+      subs = #{
+        id1 := #q_sub{
+          read = W1_S1_C2_Read
+        }
+      }
+    }
+  } = W1_S1_Clients,
+
   ?assertEqual(
-    #{},
+    #{
+      Client1 => #client{
+        monitor = W1_S1_C1_MRef,
+        rights = is_admin,
+        subs = #{
+          id1 => #q_sub{
+            fields = [<<"f1">>, <<"f2">>],
+            read = W1_S1_C1_Read,
+            no_feedback = false,
+            query = Q1_ref
+          }
+        }
+      },
+      Client2 => #client{
+        monitor = W1_S1_C2_MRef,
+        rights = is_admin,
+        subs = #{
+          id1 => #q_sub{
+            fields = [<<"f2">>, <<"f3">>],
+            read = W1_S1_C2_Read,
+            no_feedback = false,
+            query = Q2_ref
+          }
+        }
+      }
+    },
     W1_S1_Clients
   ),
 
+  % The subscription of the query is attached to the object, the rights of the object
+  % are not cached because the subscription doesn't ask for them
   ?assertEqual(
     #object{
       instance = ecomet_object:construct(O1),
-      clients = #{},
-      queries = #{Q1_ref => true},
+      clients = #{
+        Client1 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        }
+      },
       fields = #{
-        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f2">> => <<"f2 value">>
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f2">> => 1
       }
@@ -1921,23 +2011,69 @@ query_subscribe_test(Config)->
     queries = _W2_S1_Queries
   } = W2_State1,
 
+  #{
+    Client1 := #client{
+      monitor = W2_S1_C1_MRef,
+      subs = #{
+        id1 := #q_sub{
+          read = W2_S1_C1_Read
+        }
+      }
+    },
+    Client2 := #client{
+      monitor = W2_S1_C2_MRef,
+      subs = #{
+        id1 := #q_sub{
+          read = W2_S1_C2_Read
+        }
+      }
+    }
+  } = W2_S1_Clients,
+
   ?assertEqual(
-    #{},
+    #{
+      Client1 => #client{
+        monitor = W2_S1_C1_MRef,
+        rights = is_admin,
+        subs = #{
+          id1 => #q_sub{
+            fields = [<<"f1">>, <<"f2">>],
+            read = W2_S1_C1_Read,
+            no_feedback = false,
+            query = Q1_ref
+          }
+        }
+      },
+      Client2 => #client{
+        monitor = W2_S1_C2_MRef,
+        rights = is_admin,
+        subs = #{
+          id1 => #q_sub{
+            fields = [<<"f2">>, <<"f3">>],
+            read = W2_S1_C2_Read,
+            no_feedback = false,
+            query = Q2_ref
+          }
+        }
+      }
+    },
     W2_S1_Clients
   ),
 
   ?assertEqual(
     #object{
       instance = ecomet_object:construct(O2),
-      clients = #{},
-      queries = #{Q2_ref => true},
+      clients = #{
+        Client2 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        }
+      },
       fields = #{
-        <<".readgroups">> => none,
         <<"f2">> => <<"f2 value">>,
         <<"f3">> => 23
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
         <<"f2">> => 1,
         <<"f3">> => 1
       }
@@ -1986,15 +2122,17 @@ query_subscribe_test(Config)->
   ?assertEqual(
     #object{
       instance = ecomet_object:construct(O3),
-      clients = #{},
-      queries = #{Q1_ref => true},
+      clients = #{
+        Client1 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        }
+      },
       fields = #{
-        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f2">> => <<"f2 value">>
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f2">> => 1
       }
@@ -2074,15 +2212,17 @@ query_subscribe_test(Config)->
   ?assertEqual(
     #object{
       instance = ecomet_object:construct(O1),
-      clients = #{},
-      queries = #{Q2_ref => true},
+      clients = #{
+        Client2 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        }
+      },
       fields = #{
-        <<".readgroups">> => none,
         <<"f2">> => <<"f2 value">>,
         <<"f3">> => 23
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
         <<"f2">> => 1,
         <<"f3">> => 1
       }
@@ -2145,12 +2285,19 @@ query_subscribe_test(Config)->
       S = sys:get_state(W),
       ?LOGDEBUG("worker ~p State7 ~p",[N,S]),
       #state{
+        clients = Clients,
         queries = Queries
       } = S,
 
       ?assertEqual(
         false,
         maps:is_key(Q1_ref, Queries)
+      ),
+
+      % The client has no subscriptions any more, the worker doesn't keep it
+      ?assertEqual(
+        [Client2],
+        maps:keys(Clients)
       )
 
     end || N <-ecomet_subscription_pool:get_workers() ],
@@ -2348,9 +2495,18 @@ query_additive_membership_test(Config)->
     queries = Queries1
   } = sys:get_state(W),
   #object{
-    queries = ObjectQueries1
+    clients = ObjectClients1
   } = maps:get(O, Objects1),
-  ?assertEqual(1, map_size(ObjectQueries1)),
+  % Only the subscription of the query that the object satisfies is attached to it
+  ?assertEqual(
+    #{
+      Client1 => #o_client{
+        access = true,
+        subs = #{id1 => true}
+      }
+    },
+    ObjectClients1
+  ),
 
   [Q1_ref] = [
     Ref || {Ref, #query{conditions = QueryConditions}} <- maps:to_list(Queries1),
@@ -2382,15 +2538,46 @@ query_additive_membership_test(Config)->
 
   #state{
     objects = Objects2,
+    clients = Clients2,
     queries = Queries2
   } = sys:get_state(W),
   #object{
-    queries = ObjectQueries2
+    clients = ObjectClients2
   } = maps:get(O, Objects2),
 
+  % The subscriptions of the both queries are attached to the object
   ?assertEqual(
-    #{Q1_ref => true, Q2_ref => true},
-    ObjectQueries2
+    #{
+      Client1 => #o_client{
+        access = true,
+        subs = #{id1 => true}
+      },
+      Client2 => #o_client{
+        access = true,
+        subs = #{id1 => true}
+      }
+    },
+    ObjectClients2
+  ),
+
+  ?assertMatch(
+    #{
+      Client1 := #client{
+        subs = #{
+          id1 := #q_sub{
+            query = Q1_ref
+          }
+        }
+      },
+      Client2 := #client{
+        subs = #{
+          id1 := #q_sub{
+            query = Q2_ref
+          }
+        }
+      }
+    },
+    Clients2
   ),
 
   #query{
@@ -2547,21 +2734,31 @@ query_simultaneous_add_overlap_refcount_test(Config)->
     queries = Queries2
   } = sys:get_state(W),
   #object{
-    queries = ObjectQueries2,
+    clients = ObjectClients2,
     fields = ObjectFields2,
     fields_ref = ObjectFieldsRef2
   } = maps:get(O, Objects2),
 
+  % The subscriptions of the both queries are attached to the object
   ?assertEqual(
-    #{Q1_ref => true, Q2_ref => true},
-    ObjectQueries2
+    #{
+      Client1 => #o_client{
+        access = true,
+        subs = #{id1 => true}
+      },
+      Client2 => #o_client{
+        access = true,
+        subs = #{id1 => true}
+      }
+    },
+    ObjectClients2
   ),
   ?assertEqual(true, maps:is_key(<<".object">>, ObjectFields2)),
   ?assertEqual(2, maps:get(<<".object">>, ObjectFieldsRef2)),
   ?assertEqual(2, maps:get(<<"f4">>, ObjectFieldsRef2)),
-  % Every query needs the rights of the object to check the access of its clients
-  ?assertEqual(none, maps:get(<<".readgroups">>, ObjectFields2)),
-  ?assertEqual(2, maps:get(<<".readgroups">>, ObjectFieldsRef2)),
+  % The rights of the object are not kept, no subscription asks for them
+  ?assertEqual(false, maps:is_key(<<".readgroups">>, ObjectFields2)),
+  ?assertEqual(false, maps:is_key(<<".readgroups">>, ObjectFieldsRef2)),
 
   #query{
     set = Q1_Set
@@ -2587,20 +2784,25 @@ query_simultaneous_add_overlap_refcount_test(Config)->
     queries = Queries3
   } = sys:get_state(W),
   #object{
-    queries = ObjectQueries3,
+    clients = ObjectClients3,
     fields = ObjectFields3,
     fields_ref = ObjectFieldsRef3
   } = maps:get(O, Objects3),
 
   ?assertEqual(
-    #{Q2_ref => true},
-    ObjectQueries3
+    #{
+      Client2 => #o_client{
+        access = true,
+        subs = #{id1 => true}
+      }
+    },
+    ObjectClients3
   ),
   ?assertEqual(true, maps:is_key(<<".object">>, ObjectFields3)),
   ?assertEqual(1, maps:get(<<".object">>, ObjectFieldsRef3)),
   ?assertEqual(1, maps:get(<<"f4">>, ObjectFieldsRef3)),
-  ?assertEqual(none, maps:get(<<".readgroups">>, ObjectFields3)),
-  ?assertEqual(1, maps:get(<<".readgroups">>, ObjectFieldsRef3)),
+  ?assertEqual(false, maps:is_key(<<".readgroups">>, ObjectFields3)),
+  ?assertEqual(false, maps:is_key(<<".readgroups">>, ObjectFieldsRef3)),
 
   #query{
     set = Q1_Set3
@@ -2640,6 +2842,22 @@ query_simultaneous_add_overlap_refcount_test(Config)->
     from_client(Client3)
   ),
 
+  % The fields are counted for each subscription, the query has two of them
+  #state{
+    objects = Objects4
+  } = sys:get_state(W),
+  #object{
+    fields_ref = ObjectFieldsRef4
+  } = maps:get(O, Objects4),
+
+  ?assertEqual(
+    #{
+      <<".object">> => 2,
+      <<"f4">> => 2
+    },
+    ObjectFieldsRef4
+  ),
+
   exit(Client1, stop),
   exit(Client2, stop),
   exit(Client3, stop),
@@ -2666,6 +2884,8 @@ query_multi_subscriptions_per_client_test(Config)->
     <<"f2">> => <<"f2 value">>,
     <<"f3">> => 12
   })),
+
+  W = whereis(?WORKER(O)),
 
   Client = start_client(<<"system">>),
   timer:sleep(100),
@@ -2725,6 +2945,31 @@ query_multi_subscriptions_per_client_test(Config)->
     from_client(Client)
   ),
 
+  % The both subscriptions are attached to the object,
+  % the fields of the query are counted for each of them
+  #state{
+    objects = Objects1
+  } = sys:get_state(W),
+
+  ?assertEqual(
+    #object{
+      instance = ecomet_object:construct(O),
+      clients = #{
+        Client => #o_client{
+          access = true,
+          subs = #{id1 => true, id2 => true}
+        }
+      },
+      fields = #{
+        <<"f1">> => <<"f1 value">>
+      },
+      fields_ref = #{
+        <<"f1">> => 2
+      }
+    },
+    maps:get(O, Objects1)
+  ),
+
   ecomet:edit_object(ecomet:open(O), #{
     <<"f1">> => <<"f1 value 2">>
   }),
@@ -2761,6 +3006,30 @@ query_multi_subscriptions_per_client_test(Config)->
 
   ok = ecomet_query:unsubscribe(Client, id2),
   timer:sleep(100),
+
+  % The object keeps the client with the subscription that is left
+  #state{
+    objects = Objects2
+  } = sys:get_state(W),
+
+  ?assertEqual(
+    #object{
+      instance = ecomet_object:construct(O),
+      clients = #{
+        Client => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        }
+      },
+      fields = #{
+        <<"f1">> => <<"f1 value 2">>
+      },
+      fields_ref = #{
+        <<"f1">> => 1
+      }
+    },
+    maps:get(O, Objects2)
+  ),
 
   ecomet:edit_object(ecomet:open(O), #{
     <<"f1">> => <<"f1 value 3">>
@@ -2881,7 +3150,7 @@ query_same_test(Config)->
 
   #state{
     objects = W1_S1_Objects,
-    clients = _W1_S1_Clients,
+    clients = W1_S1_Clients,
     queries = W1_S1_Queries
   } = W1_State1,
 
@@ -2898,18 +3167,10 @@ query_same_test(Config)->
         fields = [<<"f1">>, <<"f2">>],
         clients = #{
           Client1 := #{
-            id1 := #q_client{
-              no_feedback = false,
-              read = _,
-              rights = is_admin
-            }
+            id1 := true
           },
           Client2 := #{
-            id2 := #q_client{
-              no_feedback = false,
-              read = _,
-              rights = is_admin
-            }
+            id2 := true
           }
         },
         set = _W1_S1_Q1_Set
@@ -2918,20 +3179,56 @@ query_same_test(Config)->
     W1_S1_Queries
   ),
 
+  ?assertMatch(
+    #{
+      Client1 := #client{
+        rights = is_admin,
+        subs = #{
+          id1 := #q_sub{
+            fields = [<<"f1">>, <<"f2">>],
+            read = _,
+            no_feedback = false,
+            query = Q1_ref
+          }
+        }
+      },
+      Client2 := #client{
+        rights = is_admin,
+        subs = #{
+          id2 := #q_sub{
+            fields = [<<"f1">>, <<"f2">>],
+            read = _,
+            no_feedback = false,
+            query = Q1_ref
+          }
+        }
+      }
+    },
+    W1_S1_Clients
+  ),
+
+  % The both subscriptions are attached to the object,
+  % the fields of the query are counted for each of them
   ?assertEqual(
     #object{
       instance = ecomet_object:construct(O1),
-      clients = #{},
-      queries = #{Q1_ref => true},
+      clients = #{
+        Client1 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = true,
+          subs = #{id2 => true}
+        }
+      },
       fields = #{
-        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f2">> => <<"f2 value">>
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
-        <<"f1">> => 1,
-        <<"f2">> => 1
+        <<"f1">> => 2,
+        <<"f2">> => 2
       }
     },
     maps:get(O1, W1_S1_Objects)
@@ -2982,17 +3279,23 @@ query_same_test(Config)->
   ?assertEqual(
     #object{
       instance = ecomet_object:construct(O1),
-      clients = #{},
-      queries = #{Q1_ref => true},
+      clients = #{
+        Client1 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = true,
+          subs = #{id2 => true}
+        }
+      },
       fields = #{
-        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value 2">>,
         <<"f2">> => <<"f2 value">>
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
-        <<"f1">> => 1,
-        <<"f2">> => 1
+        <<"f1">> => 2,
+        <<"f2">> => 2
       }
     },
     maps:get(O1, W1_S2_Objects)
@@ -3006,7 +3309,7 @@ query_same_test(Config)->
 
   #state{
     objects = W1_S3_Objects,
-    clients = _W1_S3_Clients,
+    clients = W1_S3_Clients,
     queries = W1_S3_Queries
   } = W1_State3,
 
@@ -3023,14 +3326,38 @@ query_same_test(Config)->
     }
   } = W1_S3_Queries,
 
+  % The object stays in the query, it has lost only the client that is gone
   ?assertEqual(
-    W1_S2_Objects,
+    #{
+      O1 => #object{
+        instance = ecomet_object:construct(O1),
+        clients = #{
+          Client2 => #o_client{
+            access = true,
+            subs = #{id2 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => <<"f1 value 2">>,
+          <<"f2">> => <<"f2 value">>
+        },
+        fields_ref = #{
+          <<"f1">> => 1,
+          <<"f2">> => 1
+        }
+      }
+    },
     W1_S3_Objects
   ),
 
   ?assertEqual(
     [Client2],
     maps:keys(W1_S3_Q1_Clients)
+  ),
+
+  ?assertEqual(
+    [Client2],
+    maps:keys(W1_S3_Clients)
   ),
 
 
@@ -3042,6 +3369,309 @@ query_same_test(Config)->
     clients = #{},
     queries = #{}
   } = sys:get_state(W1),
+
+  ok.
+
+% The clients join the query that already follows its objects and leave it one by one.
+% The objects of the query get and lose the clients along with the query,
+% an object is dropped only when it has lost its last client
+query_add_remove_client_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_add_remove_client_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  [O1, O2] = [
+    ?OID(ecomet:create_object(#{
+      <<".name">> => Name,
+      <<".pattern">> => P1,
+      <<".folder">> => F,
+      <<"f1">> => <<Name/binary, " f1">>,
+      <<"f3">> => 12
+    })) || Name <- [<<"object1">>, <<"object2">>]
+  ],
+
+  Client1 = start_client(<<"system">>),
+  Client2 = start_client(<<"system">>),
+  Client3 = start_client(<<"system">>),
+  timer:sleep(100),
+
+  Conditions = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f3">>,'=',12}
+  ]},
+
+  Subscribe =
+    fun(Client, ID, Stateless)->
+      ecomet_query:subscribe(
+        ID,
+        [root],
+        [<<"f1">>],
+        Conditions,
+        #{
+          stateless => Stateless,
+          no_feedback => false,
+          client => Client
+        }
+      )
+    end,
+
+  Create =
+    fun(ID, OID, Name)->
+      ?SUBSCRIPTION(
+        ID,
+        create,
+        OID,
+        #{
+          <<"f1">> => <<Name/binary, " f1">>
+        }
+      )
+    end,
+
+  % The object in the state of the worker that is in charge of it
+  WorkerObject =
+    fun(OID)->
+      #state{
+        objects = Objects
+      } = sys:get_state(?WORKER(OID)),
+      maps:get(OID, Objects, undefined)
+    end,
+
+  %-----------The first client starts the query--------------------------
+  ok = Subscribe(Client1, id1, false),
+
+  ?assertEqual(
+    lists:sort([
+      Create(id1, O1, <<"object1">>),
+      Create(id1, O2, <<"object2">>)
+    ]),
+    client_messages(Client1)
+  ),
+
+  [Q_ref] = ecomet_subscription_query:find(
+    #{
+      action => create,
+      db => root,
+      tags => ?NEW_SET([
+        {<<".folder">>,F,simple},
+        {<<"f3">>,12,simple}
+      ])
+    }
+  ),
+
+  %-----------The client joins the query---------------------------------
+  ok = Subscribe(Client2, id2, false),
+
+  % The client gets the objects that the query already follows
+  ?assertEqual(
+    lists:sort([
+      Create(id2, O1, <<"object1">>),
+      Create(id2, O2, <<"object2">>)
+    ]),
+    client_messages(Client2)
+  ),
+  ?assertEqual([], client_messages(Client1)),
+
+  % The client is attached to every object of the query,
+  % the field of the query is counted for each subscription
+  [ ?assertEqual(
+      #object{
+        instance = ecomet_object:construct(OID),
+        clients = #{
+          Client1 => #o_client{
+            access = true,
+            subs = #{id1 => true}
+          },
+          Client2 => #o_client{
+            access = true,
+            subs = #{id2 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => F1
+        },
+        fields_ref = #{
+          <<"f1">> => 2
+        }
+      },
+      WorkerObject(OID)
+    ) || {OID, F1} <- [{O1, <<"object1 f1">>}, {O2, <<"object2 f1">>}] ],
+
+  %-----------The stateless client joins the query-----------------------
+  ok = Subscribe(Client3, id3, true),
+
+  % The client doesn't get the objects but it's attached to them as well
+  ?assertEqual([], client_messages(Client3)),
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+
+  [ ?assertEqual(
+      #object{
+        instance = ecomet_object:construct(OID),
+        clients = #{
+          Client1 => #o_client{
+            access = true,
+            subs = #{id1 => true}
+          },
+          Client2 => #o_client{
+            access = true,
+            subs = #{id2 => true}
+          },
+          Client3 => #o_client{
+            access = true,
+            subs = #{id3 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => F1
+        },
+        fields_ref = #{
+          <<"f1">> => 3
+        }
+      },
+      WorkerObject(OID)
+    ) || {OID, F1} <- [{O1, <<"object1 f1">>}, {O2, <<"object2 f1">>}] ],
+
+  % Every worker keeps the clients of the query even if it has no objects for them
+  [ begin
+      #state{
+        clients = Clients,
+        queries = #{
+          Q_ref := #query{
+            clients = QueryClients
+          }
+        }
+      } = sys:get_state(?NAME(N)),
+
+      ?assertEqual(
+        #{
+          Client1 => #{id1 => true},
+          Client2 => #{id2 => true},
+          Client3 => #{id3 => true}
+        },
+        QueryClients
+      ),
+      ?assertEqual(
+        lists:sort([Client1, Client2, Client3]),
+        lists:sort(maps:keys(Clients))
+      )
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  % All the clients follow the objects
+  ecomet:edit_object(ecomet:open(O1), #{ <<"f1">> => <<"object1 f1 2">> }),
+
+  [ ?assertEqual(
+      [?SUBSCRIPTION(ID, update, O1, #{ <<"f1">> => <<"object1 f1 2">> })],
+      client_messages(Client)
+    ) || {Client, ID} <- [{Client1, id1}, {Client2, id2}, {Client3, id3}] ],
+
+  %-----------The client leaves the query--------------------------------
+  ok = ecomet_query:unsubscribe(Client1, id1),
+  timer:sleep(100),
+
+  % The query keeps the other clients, the objects have lost only the client that is gone
+  [ ?assertEqual(
+      #object{
+        instance = ecomet_object:construct(OID),
+        clients = #{
+          Client2 => #o_client{
+            access = true,
+            subs = #{id2 => true}
+          },
+          Client3 => #o_client{
+            access = true,
+            subs = #{id3 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => F1
+        },
+        fields_ref = #{
+          <<"f1">> => 2
+        }
+      },
+      WorkerObject(OID)
+    ) || {OID, F1} <- [{O1, <<"object1 f1 2">>}, {O2, <<"object2 f1">>}] ],
+
+  [ begin
+      #state{
+        clients = Clients,
+        queries = #{
+          Q_ref := #query{
+            clients = QueryClients
+          }
+        }
+      } = sys:get_state(?NAME(N)),
+
+      ?assertEqual(
+        #{
+          Client2 => #{id2 => true},
+          Client3 => #{id3 => true}
+        },
+        QueryClients
+      ),
+      ?assertEqual(
+        lists:sort([Client2, Client3]),
+        lists:sort(maps:keys(Clients))
+      )
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  ecomet:edit_object(ecomet:open(O2), #{ <<"f1">> => <<"object2 f1 2">> }),
+
+  ?assertEqual([], client_messages(Client1)),
+  [ ?assertEqual(
+      [?SUBSCRIPTION(ID, update, O2, #{ <<"f1">> => <<"object2 f1 2">> })],
+      client_messages(Client)
+    ) || {Client, ID} <- [{Client2, id2}, {Client3, id3}] ],
+
+  %-----------The last clients leave the query---------------------------
+  ok = ecomet_query:unsubscribe(Client2, id2),
+  timer:sleep(100),
+
+  % The objects are kept while the query has a client
+  [ ?assertEqual(
+      #object{
+        instance = ecomet_object:construct(OID),
+        clients = #{
+          Client3 => #o_client{
+            access = true,
+            subs = #{id3 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => F1
+        },
+        fields_ref = #{
+          <<"f1">> => 1
+        }
+      },
+      WorkerObject(OID)
+    ) || {OID, F1} <- [{O1, <<"object1 f1 2">>}, {O2, <<"object2 f1 2">>}] ],
+
+  ok = ecomet_query:unsubscribe(Client3, id3),
+  timer:sleep(100),
+
+  % The query has lost its last client, the workers drop it along with its objects
+  [ ?assertEqual(
+      #state{
+        objects = #{},
+        clients = #{},
+        queries = #{}
+      },
+      sys:get_state(?NAME(N))
+    ) || N <-ecomet_subscription_pool:get_workers() ],
+
+  exit(Client1, stop),
+  exit(Client2, stop),
+  exit(Client3, stop),
+  timer:sleep(100),
 
   ok.
 
@@ -3133,11 +3763,32 @@ query_light_update_test(Config)->
 
   #state{
     objects = W1_S1_Objects,
-    clients = _W1_S1_Clients,
+    clients = W1_S1_Clients,
     queries = W1_S1_Queries
   } = W1_State1,
 
   [Q1_ref] = maps:keys(W1_S1_Queries),
+
+  % The first client is subscribed to the object itself, the second one follows it by the query
+  ?assertMatch(
+    #{
+      Client1 := #client{
+        subs = #{
+          id1 := #o_sub{
+            oid = O1
+          }
+        }
+      },
+      Client2 := #client{
+        subs = #{
+          id1 := #q_sub{
+            query = Q1_ref
+          }
+        }
+      }
+    },
+    W1_S1_Clients
+  ),
 
   ?assertEqual(
     #object{
@@ -3146,17 +3797,18 @@ query_light_update_test(Config)->
         Client1 => #o_client{
           access = true,
           subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = true,
+          subs = #{id1 => true}
         }
       },
-      queries = #{Q1_ref => true},
       fields = #{
-        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f4">> => <<"f4 value">>,
         <<"f5">> => 23
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f4">> => 1,
         <<"f5">> => 2
@@ -3202,17 +3854,18 @@ query_light_update_test(Config)->
         Client1 => #o_client{
           access = true,
           subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = true,
+          subs = #{id1 => true}
         }
       },
-      queries = #{Q1_ref => true},
       fields = #{
-        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f4">> => <<"f4 value 2">>,
         <<"f5">> => 23
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f4">> => 1,
         <<"f5">> => 2
@@ -3263,17 +3916,18 @@ query_light_update_test(Config)->
         Client1 => #o_client{
           access = true,
           subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = true,
+          subs = #{id1 => true}
         }
       },
-      queries = #{Q1_ref => true},
       fields = #{
-        <<".readgroups">> => none,
         <<"f1">> => <<"f1 value">>,
         <<"f4">> => <<"f4 value 2">>,
         <<"f5">> => 34
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
         <<"f1">> => 1,
         <<"f4">> => 1,
         <<"f5">> => 2
@@ -3291,6 +3945,465 @@ query_light_update_test(Config)->
     clients = #{},
     queries = #{}
   } = sys:get_state(W1),
+  ok.
+
+% The worker keeps only the fields of the object that its subscriptions ask for.
+% The commit that changes none of them notifies nobody and leaves the state of the worker as it is
+query_update_not_cached_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_update_not_cached_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  O1 = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object1">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<"f1">> => <<"f1 value">>,
+    <<"f2">> => <<"f2 value">>,
+    <<"f3">> => 12,
+    <<"f4">> => <<"f4 value">>,
+    <<"f5">> => 23
+  })),
+
+  W1 = whereis(?WORKER(O1)),
+
+  Client1 = start_client(<<"system">>),
+  Client2 = start_client(<<"system">>),
+  timer:sleep(100),
+
+  ok = ecomet_query:subscribe(
+    id1,
+    [root],
+    [<<"f1">>],
+    {<<".oid">>,'=',O1},
+    #{
+      stateless => false,
+      no_feedback => false,
+      client => Client1
+    }
+  ),
+
+  ok = ecomet_query:subscribe(
+    id1,
+    [root],
+    [<<"f5">>],
+    {'AND',[
+      {<<".folder">>,'=',F},
+      {<<"f3">>,'=',12}
+    ]},
+    #{
+      stateless => false,
+      no_feedback => false,
+      client => Client2
+    }
+  ),
+
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, create, O1, #{ <<"f1">> => <<"f1 value">> })],
+    client_messages(Client1)
+  ),
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, create, O1, #{ <<"f5">> => 23 })],
+    client_messages(Client2)
+  ),
+
+  W1_State1 = sys:get_state(W1),
+  ?LOGDEBUG("W1_State1 ~p",[W1_State1]),
+
+  #state{
+    objects = W1_S1_Objects
+  } = W1_State1,
+
+  ?assertEqual(
+    #object{
+      instance = ecomet_object:construct(O1),
+      clients = #{
+        Client1 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        }
+      },
+      fields = #{
+        <<"f1">> => <<"f1 value">>,
+        <<"f5">> => 23
+      },
+      fields_ref = #{
+        <<"f1">> => 1,
+        <<"f5">> => 1
+      }
+    },
+    maps:get(O1, W1_S1_Objects)
+  ),
+
+  %-------------------update (index changes)-----------------------------
+  ecomet:edit_object(ecomet:open(O1), #{ <<"f2">> => <<"f2 value 2">> }),
+
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+
+  ?assertEqual(W1_State1, sys:get_state(W1)),
+
+  %-------------------light update (no index changes)--------------------
+  ecomet:edit_object(ecomet:open(O1), #{ <<"f4">> => <<"f4 value 2">> }),
+
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+
+  ?assertEqual(W1_State1, sys:get_state(W1)),
+
+  %-------------------update of the field that the worker keeps----------
+  ecomet:edit_object(ecomet:open(O1), #{
+    <<"f1">> => <<"f1 value 2">>,
+    <<"f2">> => <<"f2 value 3">>
+  }),
+
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, update, O1, #{ <<"f1">> => <<"f1 value 2">> })],
+    client_messages(Client1)
+  ),
+  ?assertEqual([], client_messages(Client2)),
+
+  W1_State2 = sys:get_state(W1),
+  ?LOGDEBUG("W1_State2 ~p",[W1_State2]),
+
+  #state{
+    objects = W1_S2_Objects
+  } = W1_State2,
+
+  ?assertEqual(
+    #object{
+      instance = ecomet_object:construct(O1),
+      clients = #{
+        Client1 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        }
+      },
+      fields = #{
+        <<"f1">> => <<"f1 value 2">>,
+        <<"f5">> => 23
+      },
+      fields_ref = #{
+        <<"f1">> => 1,
+        <<"f5">> => 1
+      }
+    },
+    maps:get(O1, W1_S2_Objects)
+  ),
+
+  exit(Client1, stop),
+  exit(Client2, stop),
+  timer:sleep(100),
+
+  ?assertEqual(
+    #state{
+      objects = #{},
+      clients = #{},
+      queries = #{}
+    },
+    sys:get_state(W1)
+  ),
+
+  ok.
+
+% The deleted object leaves the sets of all the queries that it was in.
+% The clients lose their subscriptions to the object itself, their subscriptions to the queries stay
+query_delete_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_delete_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  O1 = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object1">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<"f1">> => <<"f1 value">>,
+    <<"f2">> => <<"f2 value">>,
+    <<"f3">> => 12,
+    <<"f4">> => <<"f4 value">>
+  })),
+
+  W1 = whereis(?WORKER(O1)),
+
+  Client1 = start_client(<<"system">>),
+  Client2 = start_client(<<"system">>),
+  timer:sleep(100),
+
+  Conditions1 = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f1">>,'=',<<"f1 value">>}
+  ]},
+  Conditions2 = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f3">>,'=',12}
+  ]},
+
+  ok = ecomet_query:subscribe(
+    id1,
+    [root],
+    [<<"f4">>],
+    Conditions1,
+    #{
+      stateless => false,
+      no_feedback => false,
+      client => Client1
+    }
+  ),
+
+  ok = ecomet_query:subscribe(
+    id2,
+    [root],
+    [<<"f2">>],
+    {<<".oid">>,'=',O1},
+    #{
+      stateless => false,
+      no_feedback => false,
+      client => Client1
+    }
+  ),
+
+  ok = ecomet_query:subscribe(
+    id1,
+    [root],
+    [<<"f3">>, <<"f4">>],
+    Conditions2,
+    #{
+      stateless => false,
+      no_feedback => false,
+      client => Client2
+    }
+  ),
+
+  ?assertEqual(
+    [
+      ?SUBSCRIPTION(id1, create, O1, #{ <<"f4">> => <<"f4 value">> }),
+      ?SUBSCRIPTION(id2, create, O1, #{ <<"f2">> => <<"f2 value">> })
+    ],
+    client_messages(Client1)
+  ),
+  ?assertEqual(
+    [
+      ?SUBSCRIPTION(
+        id1,
+        create,
+        O1,
+        #{
+          <<"f3">> => 12,
+          <<"f4">> => <<"f4 value">>
+        }
+      )
+    ],
+    client_messages(Client2)
+  ),
+
+  W1_State1 = sys:get_state(W1),
+  ?LOGDEBUG("W1_State1 ~p",[W1_State1]),
+
+  #state{
+    objects = W1_S1_Objects,
+    clients = W1_S1_Clients,
+    queries = W1_S1_Queries
+  } = W1_State1,
+
+  [Q1_ref] = [
+    Ref || {Ref, #query{conditions = QueryConditions}} <- maps:to_list(W1_S1_Queries),
+      QueryConditions =:= Conditions1
+  ],
+  [Q2_ref] = [
+    Ref || {Ref, #query{conditions = QueryConditions}} <- maps:to_list(W1_S1_Queries),
+      QueryConditions =:= Conditions2
+  ],
+
+  #{
+    Client1 := W1_S1_Client1 = #client{
+      subs = #{
+        id1 := W1_S1_C1_QuerySub = #q_sub{
+          query = Q1_ref
+        },
+        id2 := #o_sub{
+          oid = O1
+        }
+      }
+    },
+    Client2 := W1_S1_Client2 = #client{
+      subs = #{
+        id1 := #q_sub{
+          query = Q2_ref
+        }
+      }
+    }
+  } = W1_S1_Clients,
+
+  ?assertEqual(
+    #object{
+      instance = ecomet_object:construct(O1),
+      clients = #{
+        Client1 => #o_client{
+          access = true,
+          subs = #{id1 => true, id2 => true}
+        },
+        Client2 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        }
+      },
+      fields = #{
+        <<"f2">> => <<"f2 value">>,
+        <<"f3">> => 12,
+        <<"f4">> => <<"f4 value">>
+      },
+      fields_ref = #{
+        <<"f2">> => 1,
+        <<"f3">> => 1,
+        <<"f4">> => 2
+      }
+    },
+    maps:get(O1, W1_S1_Objects)
+  ),
+
+  #query{
+    set = W1_S1_Q1_Set
+  } = maps:get(Q1_ref, W1_S1_Queries),
+  #query{
+    set = W1_S1_Q2_Set
+  } = maps:get(Q2_ref, W1_S1_Queries),
+
+  ?assertEqual(true, ecomet_resultset:contains(O1, W1_S1_Q1_Set)),
+  ?assertEqual(true, ecomet_resultset:contains(O1, W1_S1_Q2_Set)),
+
+  %-----------Delete the object------------------------------------------
+  ok = ecomet:delete_object(ecomet:open(O1)),
+
+  ?assertEqual(
+    [
+      ?SUBSCRIPTION(id1, delete, O1, #{}),
+      ?SUBSCRIPTION(id2, delete, O1, #{})
+    ],
+    client_messages(Client1)
+  ),
+  ?assertEqual(
+    [
+      ?SUBSCRIPTION(id1, delete, O1, #{})
+    ],
+    client_messages(Client2)
+  ),
+
+  W1_State2 = sys:get_state(W1),
+  ?LOGDEBUG("W1_State2 ~p",[W1_State2]),
+
+  #state{
+    objects = W1_S2_Objects,
+    clients = W1_S2_Clients,
+    queries = W1_S2_Queries
+  } = W1_State2,
+
+  ?assertEqual(false, maps:is_key(O1, W1_S2_Objects)),
+
+  % The queries have lost the object but not the clients
+  #query{
+    clients = W1_S2_Q1_Clients,
+    set = W1_S2_Q1_Set
+  } = maps:get(Q1_ref, W1_S2_Queries),
+  #query{
+    clients = W1_S2_Q2_Clients,
+    set = W1_S2_Q2_Set
+  } = maps:get(Q2_ref, W1_S2_Queries),
+
+  ?assertEqual(false, ecomet_resultset:contains(O1, W1_S2_Q1_Set)),
+  ?assertEqual(false, ecomet_resultset:contains(O1, W1_S2_Q2_Set)),
+
+  ?assertEqual(
+    #{
+      Client1 => #{id1 => true}
+    },
+    W1_S2_Q1_Clients
+  ),
+  ?assertEqual(
+    #{
+      Client2 => #{id1 => true}
+    },
+    W1_S2_Q2_Clients
+  ),
+
+  % The subscription to the object itself has gone along with the object,
+  % the subscriptions to the queries are kept as they were
+  ?assertEqual(
+    #{
+      Client1 => W1_S1_Client1#client{
+        subs = #{
+          id1 => W1_S1_C1_QuerySub
+        }
+      },
+      Client2 => W1_S1_Client2
+    },
+    W1_S2_Clients
+  ),
+
+  %-----------The queries go on following the objects--------------------
+  O2 = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object2">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<"f1">> => <<"f1 value">>,
+    <<"f2">> => <<"f2 value">>,
+    <<"f3">> => 12,
+    <<"f4">> => <<"f4 value">>
+  })),
+
+  ?assertEqual(
+    [
+      ?SUBSCRIPTION(id1, create, O2, #{ <<"f4">> => <<"f4 value">> })
+    ],
+    client_messages(Client1)
+  ),
+  ?assertEqual(
+    [
+      ?SUBSCRIPTION(
+        id1,
+        create,
+        O2,
+        #{
+          <<"f3">> => 12,
+          <<"f4">> => <<"f4 value">>
+        }
+      )
+    ],
+    client_messages(Client2)
+  ),
+
+  exit(Client1, stop),
+  exit(Client2, stop),
+  timer:sleep(100),
+
+  ?assertEqual(
+    #state{
+      objects = #{},
+      clients = #{},
+      queries = #{}
+    },
+    sys:get_state(W1)
+  ),
+
   ok.
 
 query_stateless_test(Config)->
@@ -3396,20 +4509,27 @@ query_stateless_test(Config)->
     maps:get(Q1_ref, W1_S1_Queries)
   ),
 
+  % The stateless subscription is attached to the object as well, it follows the updates
   ?assertEqual(
     #object{
       instance = ecomet_object:construct(O1),
-      clients = #{},
-      queries = #{Q1_ref => true},
+      clients = #{
+        Client1 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        }
+      },
       fields = #{
-        <<".readgroups">> => none,
         <<"f4">> => <<"f4 value">>,
         <<"f5">> => 23
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
-        <<"f4">> => 1,
-        <<"f5">> => 1
+        <<"f4">> => 2,
+        <<"f5">> => 2
       }
     },
     maps:get(O1, W1_S1_Objects)
@@ -3518,7 +4638,7 @@ query_no_feedback_test(Config)->
 
   #state{
     objects = _W1_S1_Objects,
-    clients = _W1_S1_Clients,
+    clients = W1_S1_Clients,
     queries = W1_S1_Queries
   } = W1_State1,
 
@@ -3530,23 +4650,41 @@ query_no_feedback_test(Config)->
       fields = _,
       clients = #{
         Client1 := #{
-          id1 := #q_client{
-            no_feedback = false,
-            read = _,
-            rights = is_admin
-          }
+          id1 := true
         },
         Client2 := #{
-          id1 := #q_client{
-            no_feedback = true,
-            read = _,
-            rights = is_admin
-          }
+          id1 := true
         }
       },
       set = _
     },
     maps:get(Q1_ref, W1_S1_Queries)
+  ),
+
+  ?assertMatch(
+    #{
+      Client1 := #client{
+        rights = is_admin,
+        subs = #{
+          id1 := #q_sub{
+            read = _,
+            no_feedback = false,
+            query = Q1_ref
+          }
+        }
+      },
+      Client2 := #client{
+        rights = is_admin,
+        subs = #{
+          id1 := #q_sub{
+            read = _,
+            no_feedback = true,
+            query = Q1_ref
+          }
+        }
+      }
+    },
+    W1_S1_Clients
   ),
 
   client_run(
@@ -3699,6 +4837,7 @@ query_update_rights_test(Config)->
   % Each client is checked against the rights of the object
   #state{
     objects = W_S1_Objects,
+    clients = W_S1_Clients,
     queries = W_S1_Queries
   } = sys:get_state(W),
 
@@ -3715,46 +4854,69 @@ query_update_rights_test(Config)->
     set = W_S1_Set
   } = maps:get(Q_ref, W_S1_Queries),
 
-  ?assertMatch(
+  ?assertEqual(
     #{
-      Client1 := #{
-        id1 := #q_client{
-          no_feedback = false,
-          read = _,
-          rights = Rights1
-        }
-      },
-      Client2 := #{
-        id1 := #q_client{
-          no_feedback = false,
-          read = _,
-          rights = Rights2
-        }
-      }
+      Client1 => #{id1 => true},
+      Client2 => #{id1 => true}
     },
     W_S1_QueryClients
   ),
-  ?assertEqual(2, map_size(W_S1_QueryClients)),
+
+  % The worker keeps the rights of the clients
+  ?assertMatch(
+    #{
+      Client1 := #client{
+        rights = Rights1,
+        subs = #{
+          id1 := #q_sub{
+            read = _,
+            no_feedback = false,
+            query = Q_ref
+          }
+        }
+      },
+      Client2 := #client{
+        rights = Rights2,
+        subs = #{
+          id1 := #q_sub{
+            read = _,
+            no_feedback = false,
+            query = Q_ref
+          }
+        }
+      }
+    },
+    W_S1_Clients
+  ),
+  ?assertEqual(2, map_size(W_S1_Clients)),
 
   ?assertEqual(
     ecomet_resultset:add_oid(O, ecomet_resultset:new()),
     W_S1_Set
   ),
 
+  % The both clients are attached to the object, the worker keeps the access of each one.
+  % The rights of the object are not kept, the subscriptions don't ask for them
   ?assertEqual(
     #object{
       instance = ecomet_object:construct(O),
-      clients = #{},
-      queries = #{Q_ref => true},
+      clients = #{
+        Client1 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = false,
+          subs = #{id1 => true}
+        }
+      },
       fields = #{
-        <<".readgroups">> => [UG1],
         <<"f1">> => <<"f1 value">>,
         <<"f2">> => <<"f2 value">>
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
-        <<"f1">> => 1,
-        <<"f2">> => 1
+        <<"f1">> => 2,
+        <<"f2">> => 2
       }
     },
     maps:get(O, W_S1_Objects)
@@ -3804,17 +4966,27 @@ query_update_rights_test(Config)->
     from_client(Client2)
   ),
 
-  % The worker keeps the actual rights of the object
+  % The worker keeps the actual access of the clients
   #state{
     objects = #{
       O := #object{
-        fields = #{
-          <<".readgroups">> := W_S2_ReadGroups
-        }
+        clients = W_S2_ObjectClients
       }
     }
   } = sys:get_state(W),
-  ?assertEqual(ordsets:from_list([UG1, UG2]), W_S2_ReadGroups),
+  ?assertEqual(
+    #{
+      Client1 => #o_client{
+        access = true,
+        subs = #{id1 => true}
+      },
+      Client2 => #o_client{
+        access = true,
+        subs = #{id1 => true}
+      }
+    },
+    W_S2_ObjectClients
+  ),
 
   ecomet:edit_object(ecomet:open(O),#{
     <<".readgroups">> => [UG2]
@@ -3870,15 +5042,28 @@ query_update_rights_test(Config)->
     ecomet_resultset:contains(O, W_S3_Set)
   ),
 
-  ?assertMatch(
+  ?assertEqual(
     #object{
-      queries = W_S3_ObjectQueries,
+      instance = ecomet_object:construct(O),
+      clients = #{
+        Client1 => #o_client{
+          access = false,
+          subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = false,
+          subs = #{id1 => true}
+        }
+      },
       fields = #{
-        <<".readgroups">> := [],
-        <<"f1">> := <<"f1 value 2">>,
-        <<"f2">> := <<"f2 value">>
+        <<"f1">> => <<"f1 value 2">>,
+        <<"f2">> => <<"f2 value">>
+      },
+      fields_ref = #{
+        <<"f1">> => 2,
+        <<"f2">> => 2
       }
-    } when W_S3_ObjectQueries =:= #{Q_ref => true},
+    },
     maps:get(O, W_S3_Objects)
   ),
 
@@ -4183,6 +5368,7 @@ query_rights_test(Config)->
 
   [ begin
       #state{
+        clients = Clients,
         queries = Queries
       } = sys:get_state(?NAME(N)),
 
@@ -4192,27 +5378,30 @@ query_rights_test(Config)->
           QueryConditions =:= Conditions
       ],
 
-      ?assertMatch(
+      ?assertEqual(
         #{
-          Client1 := #{
-            id1 := #q_client{
-              rights = Rights1
-            }
-          },
-          Client2 := #{
-            id1 := #q_client{
-              rights = Rights2
-            }
-          },
-          Admin := #{
-            id1 := #q_client{
-              rights = is_admin
-            }
-          }
+          Client1 => #{id1 => true},
+          Client2 => #{id1 => true},
+          Admin => #{id1 => true}
         },
         QueryClients
       ),
-      ?assertEqual(3, map_size(QueryClients))
+
+      ?assertMatch(
+        #{
+          Client1 := #client{
+            rights = Rights1
+          },
+          Client2 := #client{
+            rights = Rights2
+          },
+          Admin := #client{
+            rights = is_admin
+          }
+        },
+        Clients
+      ),
+      ?assertEqual(3, map_size(Clients))
 
     end || N <-ecomet_subscription_pool:get_workers() ],
 
@@ -4296,6 +5485,168 @@ query_rights_test(Config)->
 
   exit(Client1, stop),
   exit(Client2, stop),
+  exit(Admin, stop),
+  timer:sleep(100),
+
+  ok.
+
+% The client joins the query when the read groups of one of its objects can't be read.
+% The client is attached to the object without the access to it,
+% the other objects of the query are not affected
+query_rights_read_error_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  UG1 = ?GET(ug1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_rights_read_error_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  CreateObject =
+    fun(Name)->
+      ?OID(ecomet:create_object(#{
+        <<".name">> => Name,
+        <<".pattern">> => P1,
+        <<".folder">> => F,
+        <<".readgroups">> => [UG1],
+        <<"f1">> => <<Name/binary, " f1">>,
+        <<"f3">> => 12
+      }))
+    end,
+
+  O1 = CreateObject(<<"object1">>),
+  % The read groups of the object are not going to be available
+  O2 = CreateObject(<<"object2">>),
+  O3 = CreateObject(<<"object3">>),
+
+  Client1 = start_client(<<"user1">>),
+  Admin = start_client(<<"system">>),
+  timer:sleep(100),
+
+  Subscribe =
+    fun(Client)->
+      ecomet_query:subscribe(
+        id1,
+        [root],
+        [<<"f1">>],
+        {'AND',[
+          {<<".folder">>,'=',F},
+          {<<"f3">>,'=',12}
+        ]},
+        #{
+          stateless => false,
+          no_feedback => false,
+          client => Client
+        }
+      )
+    end,
+
+  Create =
+    fun(OID, Name)->
+      ?SUBSCRIPTION(
+        id1,
+        create,
+        OID,
+        #{
+          <<"f1">> => <<Name/binary, " f1">>
+        }
+      )
+    end,
+
+  %-----------The admin initializes the query----------------------------
+  ok = Subscribe(Admin),
+
+  ?assertEqual(
+    lists:sort([
+      Create(O1, <<"object1">>),
+      Create(O2, <<"object2">>),
+      Create(O3, <<"object3">>)
+    ]),
+    client_messages(Admin)
+  ),
+
+  %-----------The client joins the query---------------------------------
+  meck:new(ecomet, [passthrough]),
+  meck:expect(ecomet, read_field, fun(Object, Field)->
+    case {ecomet_object:get_oid(Object), Field} of
+      {O2, <<".readgroups">>}->
+        {error, not_available};
+      _->
+        meck:passthrough([Object, Field])
+    end
+  end),
+
+  ok = Subscribe(Client1),
+
+  % The client has rights for all the objects but it gets only those
+  % that the worker was able to check the rights for
+  ?assertEqual(
+    lists:sort([
+      Create(O1, <<"object1">>),
+      Create(O3, <<"object3">>)
+    ]),
+    client_messages(Client1)
+  ),
+  ?assertEqual([], client_messages(Admin)),
+
+  meck:unload(ecomet),
+
+  % The client is attached to all the objects of the query
+  [ begin
+      #state{
+        objects = Objects
+      } = sys:get_state(?WORKER(OID)),
+
+      ?assertEqual(
+        #object{
+          instance = ecomet_object:construct(OID),
+          clients = #{
+            Client1 => #o_client{
+              access = Access,
+              subs = #{id1 => true}
+            },
+            Admin => #o_client{
+              access = true,
+              subs = #{id1 => true}
+            }
+          },
+          fields = #{
+            <<"f1">> => <<Name/binary, " f1">>
+          },
+          fields_ref = #{
+            <<"f1">> => 2
+          }
+        },
+        maps:get(OID, Objects)
+      )
+
+    end || {OID, Name, Access} <- [
+      {O1, <<"object1">>, true},
+      {O2, <<"object2">>, false},
+      {O3, <<"object3">>, true}
+    ]],
+
+  %-----------Update-----------------------------------------------------
+  ecomet:edit_object(ecomet:open(O2), #{ <<"f1">> => <<"object2 f1 2">> }),
+
+  % The client is not notified about the object that it has no access to
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, update, O2, #{ <<"f1">> => <<"object2 f1 2">> })],
+    client_messages(Admin)
+  ),
+
+  ecomet:edit_object(ecomet:open(O3), #{ <<"f1">> => <<"object3 f1 2">> }),
+
+  UpdateO3 = ?SUBSCRIPTION(id1, update, O3, #{ <<"f1">> => <<"object3 f1 2">> }),
+  ?assertEqual([UpdateO3], client_messages(Client1)),
+  ?assertEqual([UpdateO3], client_messages(Admin)),
+
+  exit(Client1, stop),
   exit(Admin, stop),
   timer:sleep(100),
 
@@ -4413,18 +5764,26 @@ query_update_rights_membership_test(Config)->
 
   ?assertEqual(true, ecomet_resultset:contains(O, Set3)),
 
+  % The clients are attached to the object again, their access is checked
+  % against the rights that the object has got by the commit
   ?assertEqual(
     #object{
       instance = ecomet_object:construct(O),
-      clients = #{},
-      queries = #{Q_ref => true},
+      clients = #{
+        Client1 => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        },
+        Client2 => #o_client{
+          access = false,
+          subs = #{id1 => true}
+        }
+      },
       fields = #{
-        <<".readgroups">> => [UG1],
         <<"f1">> => <<"f1 value 2">>
       },
       fields_ref = #{
-        <<".readgroups">> => 1,
-        <<"f1">> => 1
+        <<"f1">> => 2
       }
     },
     maps:get(O, Objects3)
@@ -4524,17 +5883,30 @@ query_update_rights_multi_subscriptions_test(Config)->
   #state{
     objects = #{
       O := #object{
-        queries = ObjectQueries,
+        clients = ObjectClients,
         fields_ref = ObjectFieldsRef
       }
     }
   } = sys:get_state(W),
 
-  ?assertEqual(2, map_size(ObjectQueries)),
+  % The subscriptions of the both queries are attached to the object
   ?assertEqual(
     #{
-      <<".readgroups">> => 2,
-      <<"f1">> => 1,
+      Client1 => #o_client{
+        access = true,
+        subs = #{id1 => true, id2 => true}
+      },
+      Client2 => #o_client{
+        access = false,
+        subs = #{id1 => true, id2 => true}
+      }
+    },
+    ObjectClients
+  ),
+  % The fields are counted for each subscription
+  ?assertEqual(
+    #{
+      <<"f1">> => 3,
       <<"f2">> => 1
     },
     ObjectFieldsRef
@@ -4597,6 +5969,845 @@ query_update_rights_multi_subscriptions_test(Config)->
 
   exit(Client1, stop),
   exit(Client2, stop),
+  timer:sleep(100),
+
+  ok.
+
+% The client follows the same object by the subscription to the object itself and by the query.
+% When the rights of the object are changed the both subscriptions of the client are notified
+query_update_rights_object_subscription_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  UG1 = ?GET(ug1,Config),
+  UG2 = ?GET(ug2,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_update_rights_object_subscription_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  O = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object1">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<".readgroups">> => [UG1],
+    <<"f1">> => <<"f1 value">>,
+    <<"f2">> => <<"f2 value">>,
+    <<"f3">> => 12
+  })),
+
+  W = whereis(?WORKER(O)),
+
+  Client1 = start_client(<<"user1">>),
+  Client2 = start_client(<<"user2">>),
+  timer:sleep(100),
+
+  ObjectConditions = {<<".oid">>,'=',O},
+  QueryConditions = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f3">>,'=',12}
+  ]},
+
+  [ ok = ecomet_query:subscribe(
+      ID,
+      [root],
+      Fields,
+      Conditions,
+      #{
+        stateless => false,
+        no_feedback => false,
+        client => Client
+      }
+    ) || {Client, ID, Fields, Conditions} <- [
+      % Each client has the subscription to the object and the subscription to the query
+      {Client1, id1, [<<"f1">>], ObjectConditions},
+      {Client1, id2, [<<"f2">>], QueryConditions},
+      {Client2, id1, [<<"f1">>], ObjectConditions},
+      {Client2, id2, [<<"f2">>], QueryConditions}
+    ]],
+
+  ?assertEqual(
+    lists:sort([
+      ?SUBSCRIPTION(id1, create, O, #{ <<"f1">> => <<"f1 value">> }),
+      ?SUBSCRIPTION(id2, create, O, #{ <<"f2">> => <<"f2 value">> })
+    ]),
+    client_messages(Client1)
+  ),
+  ?assertEqual([], client_messages(Client2)),
+
+  W_State1 = sys:get_state(W),
+  ?LOGDEBUG("W_State1 ~p",[W_State1]),
+
+  #state{
+    objects = W_S1_Objects
+  } = W_State1,
+
+  % The both subscriptions of the client are attached to the object, they share its access
+  ?assertEqual(
+    #{
+      O => #object{
+        instance = ecomet_object:construct(O),
+        clients = #{
+          Client1 => #o_client{
+            access = true,
+            subs = #{id1 => true, id2 => true}
+          },
+          Client2 => #o_client{
+            access = false,
+            subs = #{id1 => true, id2 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => <<"f1 value">>,
+          <<"f2">> => <<"f2 value">>
+        },
+        fields_ref = #{
+          <<"f1">> => 2,
+          <<"f2">> => 2
+        }
+      }
+    },
+    W_S1_Objects
+  ),
+
+  %-----------Client1 loses the rights, Client2 gets them----------------
+  ecomet:edit_object(ecomet:open(O),#{
+    <<".readgroups">> => [UG2]
+  }),
+
+  ?assertEqual(
+    lists:sort([
+      ?SUBSCRIPTION(id1, delete, O, #{}),
+      ?SUBSCRIPTION(id2, delete, O, #{})
+    ]),
+    client_messages(Client1)
+  ),
+  ?assertEqual(
+    lists:sort([
+      ?SUBSCRIPTION(id1, create, O, #{ <<"f1">> => <<"f1 value">> }),
+      ?SUBSCRIPTION(id2, create, O, #{ <<"f2">> => <<"f2 value">> })
+    ]),
+    client_messages(Client2)
+  ),
+
+  W_State2 = sys:get_state(W),
+  ?LOGDEBUG("W_State2 ~p",[W_State2]),
+
+  #state{
+    objects = W_S2_Objects
+  } = W_State2,
+
+  ?assertEqual(
+    #{
+      O => #object{
+        instance = ecomet_object:construct(O),
+        clients = #{
+          Client1 => #o_client{
+            access = false,
+            subs = #{id1 => true, id2 => true}
+          },
+          Client2 => #o_client{
+            access = true,
+            subs = #{id1 => true, id2 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => <<"f1 value">>,
+          <<"f2">> => <<"f2 value">>
+        },
+        fields_ref = #{
+          <<"f1">> => 2,
+          <<"f2">> => 2
+        }
+      }
+    },
+    W_S2_Objects
+  ),
+
+  %-----------Client1 gets the rights back, Client2 loses them-----------
+  ecomet:edit_object(ecomet:open(O),#{
+    <<".readgroups">> => [UG1]
+  }),
+
+  ?assertEqual(
+    lists:sort([
+      ?SUBSCRIPTION(id1, create, O, #{ <<"f1">> => <<"f1 value">> }),
+      ?SUBSCRIPTION(id2, create, O, #{ <<"f2">> => <<"f2 value">> })
+    ]),
+    client_messages(Client1)
+  ),
+  ?assertEqual(
+    lists:sort([
+      ?SUBSCRIPTION(id1, delete, O, #{}),
+      ?SUBSCRIPTION(id2, delete, O, #{})
+    ]),
+    client_messages(Client2)
+  ),
+
+  W_State3 = sys:get_state(W),
+  ?LOGDEBUG("W_State3 ~p",[W_State3]),
+
+  #state{
+    objects = W_S3_Objects
+  } = W_State3,
+
+  % The clients have the same access as they had at the beginning
+  ?assertEqual(W_S1_Objects, W_S3_Objects),
+
+  exit(Client1, stop),
+  exit(Client2, stop),
+  timer:sleep(100),
+
+  ok.
+
+% The workers don't remove the subscriptions to the queries by themselves.
+% When the client unsubscribes or dies the workers remove its subscriptions to the objects,
+% its subscriptions to the queries stay until the query server removes them
+query_lifecycle_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_lifecycle_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  O = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object1">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<"f1">> => <<"f1 value">>,
+    <<"f2">> => <<"f2 value">>,
+    <<"f3">> => 12
+  })),
+
+  W = whereis(?WORKER(O)),
+
+  Client1 = start_client(<<"system">>),
+  Client2 = start_client(<<"system">>),
+  timer:sleep(100),
+
+  QueryConditions = {'AND',[
+    {<<".folder">>,'=',F},
+    {<<"f3">>,'=',12}
+  ]},
+  ObjectConditions = {<<".oid">>,'=',O},
+
+  [ ok = ecomet_query:subscribe(
+      ID,
+      [root],
+      Fields,
+      Conditions,
+      #{
+        stateless => false,
+        no_feedback => false,
+        client => Client
+      }
+    ) || {Client, ID, Fields, Conditions} <- [
+      % Each client has the subscription to the query and the subscription to the object
+      {Client1, id1, [<<"f1">>], QueryConditions},
+      {Client1, id2, [<<"f2">>], ObjectConditions},
+      {Client2, id1, [<<"f1">>], QueryConditions},
+      {Client2, id2, [<<"f2">>], ObjectConditions}
+    ]],
+
+  [ ?assertEqual(
+      lists:sort([
+        ?SUBSCRIPTION(id1, create, O, #{ <<"f1">> => <<"f1 value">> }),
+        ?SUBSCRIPTION(id2, create, O, #{ <<"f2">> => <<"f2 value">> })
+      ]),
+      client_messages(Client)
+    ) || Client <- [Client1, Client2] ],
+
+  W_State1 = sys:get_state(W),
+  ?LOGDEBUG("W_State1 ~p",[W_State1]),
+
+  #state{
+    objects = W_S1_Objects,
+    clients = W_S1_Clients,
+    queries = W_S1_Queries
+  } = W_State1,
+
+  [Q_ref] = maps:keys(W_S1_Queries),
+
+  #{
+    Client1 := W_S1_Client1 = #client{
+      subs = #{
+        id1 := W_S1_C1_QuerySub = #q_sub{
+          query = Q_ref
+        },
+        id2 := #o_sub{
+          oid = O
+        }
+      }
+    },
+    Client2 := W_S1_Client2 = #client{
+      subs = #{
+        id1 := W_S1_C2_QuerySub = #q_sub{
+          query = Q_ref
+        },
+        id2 := #o_sub{
+          oid = O
+        }
+      }
+    }
+  } = W_S1_Clients,
+
+  ?assertEqual(
+    #{
+      O => #object{
+        instance = ecomet_object:construct(O),
+        clients = #{
+          Client1 => #o_client{
+            access = true,
+            subs = #{id1 => true, id2 => true}
+          },
+          Client2 => #o_client{
+            access = true,
+            subs = #{id1 => true, id2 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => <<"f1 value">>,
+          <<"f2">> => <<"f2 value">>
+        },
+        fields_ref = #{
+          <<"f1">> => 2,
+          <<"f2">> => 2
+        }
+      }
+    },
+    W_S1_Objects
+  ),
+
+  %-----------The client unsubscribes, the query server is late----------
+  ok = sys:suspend(ecomet_subscription_query),
+
+  ok = ecomet_query:unsubscribe(Client1, id1),
+  ok = ecomet_query:unsubscribe(Client1, id2),
+
+  W_State2 = sys:get_state(W),
+  ?LOGDEBUG("W_State2 ~p",[W_State2]),
+
+  #state{
+    objects = W_S2_Objects,
+    clients = W_S2_Clients,
+    queries = W_S2_Queries
+  } = W_State2,
+
+  % The object has lost only the subscription to the object itself
+  ?assertEqual(
+    #{
+      O => #object{
+        instance = ecomet_object:construct(O),
+        clients = #{
+          Client1 => #o_client{
+            access = true,
+            subs = #{id1 => true}
+          },
+          Client2 => #o_client{
+            access = true,
+            subs = #{id1 => true, id2 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => <<"f1 value">>,
+          <<"f2">> => <<"f2 value">>
+        },
+        fields_ref = #{
+          <<"f1">> => 2,
+          <<"f2">> => 1
+        }
+      }
+    },
+    W_S2_Objects
+  ),
+
+  % The client keeps the subscription to the query
+  ?assertEqual(
+    #{
+      Client1 => W_S1_Client1#client{
+        subs = #{
+          id1 => W_S1_C1_QuerySub
+        }
+      },
+      Client2 => W_S1_Client2
+    },
+    W_S2_Clients
+  ),
+
+  ?assertEqual(W_S1_Queries, W_S2_Queries),
+
+  % The client is still in the query in all the workers
+  [ begin
+      #state{
+        clients = Clients,
+        queries = #{
+          Q_ref := #query{
+            clients = QueryClients
+          }
+        }
+      } = sys:get_state(?NAME(N)),
+
+      ?assertEqual(
+        #{
+          Client1 => #{id1 => true},
+          Client2 => #{id1 => true}
+        },
+        QueryClients
+      ),
+      ?assertMatch(
+        #{
+          Client1 := #client{
+            subs = #{
+              id1 := #q_sub{
+                query = Q_ref
+              }
+            }
+          }
+        },
+        Clients
+      )
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  %-----------The query server removes the subscription------------------
+  ok = sys:resume(ecomet_subscription_query),
+  timer:sleep(100),
+
+  W_State3 = sys:get_state(W),
+  ?LOGDEBUG("W_State3 ~p",[W_State3]),
+
+  #state{
+    objects = W_S3_Objects,
+    clients = W_S3_Clients,
+    queries = W_S3_Queries
+  } = W_State3,
+
+  ?assertEqual(
+    #{
+      O => #object{
+        instance = ecomet_object:construct(O),
+        clients = #{
+          Client2 => #o_client{
+            access = true,
+            subs = #{id1 => true, id2 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => <<"f1 value">>,
+          <<"f2">> => <<"f2 value">>
+        },
+        fields_ref = #{
+          <<"f1">> => 1,
+          <<"f2">> => 1
+        }
+      }
+    },
+    W_S3_Objects
+  ),
+
+  ?assertEqual(
+    #{
+      Client2 => W_S1_Client2
+    },
+    W_S3_Clients
+  ),
+
+  [ begin
+      #state{
+        clients = Clients,
+        queries = #{
+          Q_ref := #query{
+            clients = QueryClients
+          }
+        }
+      } = sys:get_state(?NAME(N)),
+
+      ?assertEqual(
+        #{
+          Client2 => #{id1 => true}
+        },
+        QueryClients
+      ),
+      ?assertEqual([Client2], maps:keys(Clients))
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  %-----------The client dies, the query server is late------------------
+  ok = sys:suspend(ecomet_subscription_query),
+
+  exit(Client2, stop),
+  timer:sleep(100),
+
+  W_State4 = sys:get_state(W),
+  ?LOGDEBUG("W_State4 ~p",[W_State4]),
+
+  #state{
+    objects = W_S4_Objects,
+    clients = W_S4_Clients,
+    queries = W_S4_Queries
+  } = W_State4,
+
+  % The client that has the both kinds of subscriptions loses only the subscription to the object
+  ?assertEqual(
+    #{
+      O => #object{
+        instance = ecomet_object:construct(O),
+        clients = #{
+          Client2 => #o_client{
+            access = true,
+            subs = #{id1 => true}
+          }
+        },
+        fields = #{
+          <<"f1">> => <<"f1 value">>
+        },
+        fields_ref = #{
+          <<"f1">> => 1
+        }
+      }
+    },
+    W_S4_Objects
+  ),
+
+  ?assertEqual(
+    #{
+      Client2 => W_S1_Client2#client{
+        subs = #{
+          id1 => W_S1_C2_QuerySub
+        }
+      }
+    },
+    W_S4_Clients
+  ),
+
+  ?assertEqual(W_S3_Queries, W_S4_Queries),
+
+  % The client is still in the query in all the workers
+  [ begin
+      #state{
+        clients = Clients,
+        queries = #{
+          Q_ref := #query{
+            clients = QueryClients
+          }
+        }
+      } = sys:get_state(?NAME(N)),
+
+      ?assertEqual(
+        #{
+          Client2 => #{id1 => true}
+        },
+        QueryClients
+      ),
+      ?assertMatch(
+        #{
+          Client2 := #client{
+            subs = #{
+              id1 := #q_sub{
+                query = Q_ref
+              }
+            }
+          }
+        },
+        Clients
+      ),
+      ?assertEqual(1, map_size(Clients))
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  %-----------The query server removes the client------------------------
+  ok = sys:resume(ecomet_subscription_query),
+  timer:sleep(100),
+
+  [ ?assertEqual(
+      #state{
+        objects = #{},
+        clients = #{},
+        queries = #{}
+      },
+      sys:get_state(?NAME(N))
+    ) || N <-ecomet_subscription_pool:get_workers() ],
+
+  exit(Client1, stop),
+  timer:sleep(100),
+
+  ok.
+
+% The client of the query dies. The query stays in the index until the query server
+% removes the client, the commits go on finding it. The workers keep the query until then,
+% so no object is left waiting for the query that is already gone
+query_client_down_wait_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_client_down_wait_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  CreateObject =
+    fun(Name)->
+      ?OID(ecomet:create_object(#{
+        <<".name">> => Name,
+        <<".pattern">> => P1,
+        <<".folder">> => F,
+        <<"f1">> => <<Name/binary, " f1">>,
+        <<"f3">> => 12
+      }))
+    end,
+
+  O1 = CreateObject(<<"object1">>),
+
+  QueryState0 = sys:get_state(ecomet_subscription_query),
+
+  Client = start_client(<<"system">>),
+  timer:sleep(100),
+
+  ok = ecomet_query:subscribe(
+    id1,
+    [root],
+    [<<"f1">>],
+    {'AND',[
+      {<<".folder">>,'=',F},
+      {<<"f3">>,'=',12}
+    ]},
+    #{
+      stateless => false,
+      no_feedback => false,
+      client => Client
+    }
+  ),
+
+  ?assertEqual(
+    [?SUBSCRIPTION(id1, create, O1, #{ <<"f1">> => <<"object1 f1">> })],
+    client_messages(Client)
+  ),
+
+  Log = #{
+    action => create,
+    db => root,
+    tags => ?NEW_SET([
+      {<<".folder">>,F,simple},
+      {<<"f3">>,12,simple}
+    ])
+  },
+
+  [Q_ref] = ecomet_subscription_query:find(Log),
+
+  %-----------The client dies, the query server is late------------------
+  ok = sys:suspend(ecomet_subscription_query),
+
+  exit(Client, stop),
+  timer:sleep(100),
+
+  % The query is still in the index
+  ?assertEqual([Q_ref], ecomet_subscription_query:find(Log)),
+
+  % The workers keep the query and its client
+  [ begin
+      #state{
+        clients = Clients,
+        queries = #{
+          Q_ref := #query{
+            clients = QueryClients
+          }
+        }
+      } = sys:get_state(?NAME(N)),
+
+      ?assertEqual(
+        #{
+          Client => #{id1 => true}
+        },
+        QueryClients
+      ),
+      ?assertEqual([Client], maps:keys(Clients))
+
+    end || N <-ecomet_subscription_pool:get_workers() ],
+
+  %-----------New object-------------------------------------------------
+  O2 = CreateObject(<<"object2">>),
+
+  W2 = whereis(?WORKER(O2)),
+
+  W2_State1 = sys:get_state(W2),
+  ?LOGDEBUG("W2_State1 ~p",[W2_State1]),
+
+  #state{
+    objects = W2_S1_Objects,
+    queries = W2_S1_Queries
+  } = W2_State1,
+
+  % The worker knows the query that the commit has found, the object is added to it
+  #query{
+    clients = W2_S1_QueryClients,
+    set = W2_S1_Set
+  } = maps:get(Q_ref, W2_S1_Queries),
+
+  ?assertEqual(
+    #{
+      Client => #{id1 => true}
+    },
+    W2_S1_QueryClients
+  ),
+  ?assertEqual(true, ecomet_resultset:contains(O2, W2_S1_Set)),
+
+  ?assertEqual(
+    #object{
+      instance = ecomet_object:construct(O2),
+      clients = #{
+        Client => #o_client{
+          access = true,
+          subs = #{id1 => true}
+        }
+      },
+      fields = #{
+        <<"f1">> => <<"object2 f1">>
+      },
+      fields_ref = #{
+        <<"f1">> => 1
+      }
+    },
+    maps:get(O2, W2_S1_Objects)
+  ),
+
+  %-----------The query server removes the client------------------------
+  ok = sys:resume(ecomet_subscription_query),
+  timer:sleep(100),
+
+  ?assertEqual(QueryState0, sys:get_state(ecomet_subscription_query)),
+  ?assertEqual([], ecomet_subscription_query:find(Log)),
+
+  % The workers have dropped the query along with its objects, nothing waits for it
+  [ ?assertEqual(
+      #state{
+        objects = #{},
+        clients = #{},
+        queries = #{}
+      },
+      sys:get_state(?NAME(N))
+    ) || N <-ecomet_subscription_pool:get_workers() ],
+
+  ok.
+
+% The admin follows a lot of objects by the query and asks for no fields of them.
+% The workers keep no fields for such objects. All the objects of a worker share
+% the same term for the client and, as they have no other clients, the same map of the clients
+query_memory_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"query_memory_test">>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  OIDs = lists:sort([
+    ?OID(ecomet:create_object(#{
+      <<".name">> => <<"object", (integer_to_binary(I))/binary>>,
+      <<".pattern">> => P1,
+      <<".folder">> => F,
+      <<"f3">> => 12
+    })) || I <- lists:seq(1, 200)
+  ]),
+
+  Workers = [?NAME(N) || N <-ecomet_subscription_pool:get_workers()],
+
+  Client = start_client(<<"system">>),
+  timer:sleep(100),
+
+  ok = ecomet_query:subscribe(
+    id1,
+    [root],
+    [<<".oid">>],
+    {'AND',[
+      {<<".folder">>,'=',F},
+      {<<"f3">>,'=',12}
+    ]},
+    #{
+      stateless => false,
+      no_feedback => false,
+      client => Client
+    }
+  ),
+
+  ?assertEqual(
+    lists:sort([?SUBSCRIPTION(id1, create, OID, #{}) || OID <- OIDs]),
+    client_messages(Client)
+  ),
+
+  ObjectClient = #o_client{
+    access = true,
+    subs = #{id1 => true}
+  },
+  ObjectClients = #{
+    Client => ObjectClient
+  },
+
+  Sizes =
+    fun(Term)->
+      {erts_debug:size(Term), erts_debug:flat_size(Term)}
+    end,
+
+  Self = self(),
+
+  [ begin
+      WorkerOIDs = [OID || OID <- OIDs, ?WORKER(OID) =:= W],
+
+      #state{
+        objects = Objects
+      } = sys:get_state(W),
+
+      % The objects have no fields
+      ?assertEqual(
+        maps:from_list([
+          {OID, #object{
+            instance = ecomet_object:construct(OID),
+            clients = ObjectClients,
+            fields = #{},
+            fields_ref = #{}
+          }} || OID <- WorkerOIDs
+        ]),
+        Objects
+      ),
+
+      % The sizes are taken inside the worker, a copy of its state doesn't keep the terms shared
+      sys:replace_state(W, fun(State = #state{objects = WorkerObjects})->
+        ClientsMaps = [Clients || #object{clients = Clients} <- maps:values(WorkerObjects)],
+        ClientTerms = [maps:get(Client, Clients) || Clients <- ClientsMaps],
+        Self ! {W, Sizes(ClientTerms), Sizes(ClientsMaps)},
+        State
+      end),
+
+      % All the objects refer to the same term of the client and to the same map of the clients.
+      % Together they take as much as the list where one term is repeated for every object
+      Count = length(WorkerOIDs),
+
+      receive
+        {W, ClientTermsSizes, ClientsMapsSizes}->
+          ?assertEqual(
+            Sizes(lists:duplicate(Count, ObjectClient)),
+            ClientTermsSizes
+          ),
+          ?assertEqual(
+            Sizes(lists:duplicate(Count, ObjectClients)),
+            ClientsMapsSizes
+          )
+      end
+
+    end || W <- Workers ],
+
+  exit(Client, stop),
   timer:sleep(100),
 
   ok.
@@ -4697,6 +6908,7 @@ query_init_not_exists_test(Config)->
     #subscribe{
       id = id1,
       client = Client,
+      rights = is_admin,
       dbs = [root],
       read = Read,
       deps = Deps,
@@ -4731,6 +6943,7 @@ query_init_not_exists_test(Config)->
   [ begin
       #state{
         objects = Objects,
+        clients = Clients,
         queries = #{
           Q_ref := #query{
             clients = QueryClients,
@@ -4739,15 +6952,25 @@ query_init_not_exists_test(Config)->
         }
       } = sys:get_state(?NAME(N)),
 
+      ?assertEqual(
+        #{
+          Client => #{id1 => true}
+        },
+        QueryClients
+      ),
+
       ?assertMatch(
         #{
-          Client := #{
-            id1 := #q_client{
-              rights = is_admin
+          Client := #client{
+            rights = is_admin,
+            subs = #{
+              id1 := #q_sub{
+                query = Q_ref
+              }
             }
           }
         },
-        QueryClients
+        Clients
       ),
 
       ?assertEqual(false, maps:is_key(Deleted, Objects)),
@@ -4758,7 +6981,7 @@ query_init_not_exists_test(Config)->
   #state{
     objects = #{
       O1 := #object{
-        queries = O1_Queries
+        clients = O1_Clients
       }
     },
     queries = #{
@@ -4768,7 +6991,15 @@ query_init_not_exists_test(Config)->
     }
   } = sys:get_state(whereis(?WORKER(O1))),
 
-  ?assertEqual(#{Q_ref => true}, O1_Queries),
+  ?assertEqual(
+    #{
+      Client => #o_client{
+        access = true,
+        subs = #{id1 => true}
+      }
+    },
+    O1_Clients
+  ),
   ?assertEqual(
     ecomet_resultset:add_oid(O1, ecomet_resultset:new()),
     O1_Set
@@ -4780,11 +7011,13 @@ query_init_not_exists_test(Config)->
   [ begin
       #state{
         objects = Objects,
+        clients = Clients,
         queries = Queries
       } = sys:get_state(?NAME(N)),
 
       ?assertEqual(false, maps:is_key(Q_ref, Queries)),
-      ?assertEqual(false, maps:is_key(O1, Objects))
+      ?assertEqual(false, maps:is_key(O1, Objects)),
+      ?assertEqual(false, maps:is_key(Client, Clients))
 
     end || N <-ecomet_subscription_pool:get_workers() ],
 
@@ -4949,6 +7182,7 @@ query_async_init_test(Config)->
   [ begin
       #state{
         objects = Objects,
+        clients = Clients,
         queries = #{
           Q_ref := #query{
             clients = QueryClients,
@@ -4961,20 +7195,34 @@ query_async_init_test(Config)->
       ?assertEqual(WorkerOIDs, set_oids(Set)),
       ?assertEqual(WorkerOIDs, lists:sort(maps:keys(maps:with(All, Objects)))),
 
+      ?assertEqual(
+        #{
+          Client1 => #{id1 => true},
+          Client2 => #{id1 => true}
+        },
+        QueryClients
+      ),
+
       ?assertMatch(
         #{
-          Client1 := #{
-            id1 := #q_client{
-              rights = is_admin
+          Client1 := #client{
+            rights = is_admin,
+            subs = #{
+              id1 := #q_sub{
+                query = Q_ref
+              }
             }
           },
-          Client2 := #{
-            id1 := #q_client{
-              rights = is_admin
+          Client2 := #client{
+            rights = is_admin,
+            subs = #{
+              id1 := #q_sub{
+                query = Q_ref
+              }
             }
           }
         },
-        QueryClients
+        Clients
       )
 
     end || N <-ecomet_subscription_pool:get_workers() ],
@@ -5260,6 +7508,7 @@ query_wait_test(Config)->
     #subscribe{
       id = id1,
       client = Client1,
+      rights = Rights1,
       dbs = [root],
       read = Read,
       deps = Deps,
@@ -5298,8 +7547,28 @@ query_wait_test(Config)->
     queries = W1_S2_Queries
   } = W1_State2,
 
+  #{
+    Client1 := #client{
+      monitor = W1_S2_C1_MRef
+    }
+  } = W1_S2_Clients,
+
+  % The worker keeps the client of the query with the rights from its subscription
   ?assertEqual(
-    W1_S1_Clients,
+    #{
+      Client1 => #client{
+        monitor = W1_S2_C1_MRef,
+        rights = Rights1,
+        subs = #{
+          id1 => #q_sub{
+            fields = Deps,
+            read = Read,
+            no_feedback = false,
+            query = Q1_ref
+          }
+        }
+      }
+    },
     W1_S2_Clients
   ),
 
@@ -5307,15 +7576,17 @@ query_wait_test(Config)->
     #{
       O1 => #object{
         instance = ecomet_object:construct(O1),
-        clients = #{},
-        queries = #{Q1_ref => true},
+        clients = #{
+          Client1 => #o_client{
+            access = true,
+            subs = #{id1 => true}
+          }
+        },
         fields = #{
-          <<".readgroups">> => [UG1],
           <<"f1">> => <<"f1 value">>,
           <<"f2">> => <<"f2 value">>
         },
         fields_ref = #{
-          <<".readgroups">> => 1,
           <<"f1">> => 1,
           <<"f2">> => 1
         }
@@ -5335,11 +7606,7 @@ query_wait_test(Config)->
         fields = Deps,
         clients = #{
           Client1 => #{
-            id1 => #q_client{
-              no_feedback = false,
-              read = Read,
-              rights = Rights1
-            }
+            id1 => true
           }
         },
         set = ecomet_resultset:add_oid(O1, ecomet_resultset:new())
@@ -5383,6 +7650,7 @@ query_wait_test(Config)->
     #subscribe{
       id = id2,
       client = Client1,
+      rights = Rights1,
       dbs = [root],
       read = Read,
       deps = Deps,
@@ -5418,8 +7686,34 @@ query_wait_test(Config)->
     W2_S4_Objects
   ),
 
+  #{
+    Client1 := #client{
+      monitor = W2_S3_C1_MRef
+    }
+  } = W2_S3_Clients,
+
+  % The client has got the subscription of the query that has no objects in the worker
   ?assertEqual(
-    W2_S3_Clients,
+    #{
+      Client1 => #client{
+        monitor = W2_S3_C1_MRef,
+        rights = Rights1,
+        subs = #{
+          id1 => #q_sub{
+            fields = Deps,
+            read = Read,
+            no_feedback = false,
+            query = Q1_ref
+          },
+          id2 => #q_sub{
+            fields = Deps,
+            read = Read,
+            no_feedback = false,
+            query = Q2_ref
+          }
+        }
+      }
+    },
     W2_S4_Clients
   ),
 
@@ -5433,11 +7727,7 @@ query_wait_test(Config)->
       fields = Deps,
       clients = #{
         Client1 => #{
-          id2 => #q_client{
-            no_feedback = false,
-            read = Read,
-            rights = Rights1
-          }
+          id2 => true
         }
       },
       set = ecomet_resultset:new()
@@ -5494,6 +7784,19 @@ query_wait_test(Config)->
     message_timeout,
     from_client(Client1)
   ),
+
+  % The queries are not registered in the query server, remove them from the workers
+  ok = ecomet_subscription_object:remove_query_client(Q1_ref, Client1, id1),
+  ok = ecomet_subscription_object:remove_query_client(Q2_ref, Client1, id2),
+
+  [ ?assertEqual(
+      #state{
+        objects = #{},
+        clients = #{},
+        queries = #{}
+      },
+      sys:get_state(W)
+    ) || W <- Workers ],
 
   exit(Client1, stop),
   timer:sleep(100),
@@ -5763,6 +8066,163 @@ verify_object_delete_test(Config)->
 
   ok.
 
+% The worker doesn't keep the read groups of the object if no subscription asks for them.
+% The verification takes them from the object to check the access of its clients,
+% the object that is followed only by admins doesn't need it
+verify_object_rights_test(Config)->
+  P1 = ?GET(p1,Config),
+
+  UG1 = ?GET(ug1,Config),
+  UG2 = ?GET(ug2,Config),
+
+  ecomet:dirty_login(<<"system">>),
+
+  Unique = integer_to_binary(erlang:unique_integer([positive, monotonic])),
+  F = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"verify_object_rights_test_", Unique/binary>>,
+    <<".pattern">> => ?OID(<<"/root/.patterns/.folder">>),
+    <<".folder">> => ?OID(<<"/root">>)
+  })),
+
+  O1 = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object1">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<".readgroups">> => [UG1],
+    <<"f1">> => <<"verify object rights f1">>
+  })),
+
+  O2 = ?OID(ecomet:create_object(#{
+    <<".name">> => <<"object2">>,
+    <<".pattern">> => P1,
+    <<".folder">> => F,
+    <<".readgroups">> => [UG1],
+    <<"f1">> => <<"verify object rights f1">>
+  })),
+
+  Client1 = start_client(<<"user1">>),
+  Client2 = start_client(<<"user2">>),
+  Admin = start_client(<<"system">>),
+  timer:sleep(100),
+
+  [ ok = ecomet_query:subscribe(
+      id_verify_object_rights,
+      [root],
+      [<<"f1">>],
+      {<<".oid">>,'=',OID},
+      #{
+        stateless => false,
+        no_feedback => false,
+        client => Client
+      }
+    ) || {Client, OID} <- [
+      {Client1, O1},
+      {Client2, O1},
+      % The second object is followed only by the admin
+      {Admin, O2}
+    ]],
+
+  Create = ?SUBSCRIPTION(
+    id_verify_object_rights,
+    create,
+    O1,
+    #{
+      <<"f1">> => <<"verify object rights f1">>
+    }
+  ),
+  Delete = ?SUBSCRIPTION(id_verify_object_rights, delete, O1, #{}),
+
+  ?assertEqual([Create], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+  ?assertEqual(
+    [
+      ?SUBSCRIPTION(
+        id_verify_object_rights,
+        create,
+        O2,
+        #{
+          <<"f1">> => <<"verify object rights f1">>
+        }
+      )
+    ],
+    client_messages(Admin)
+  ),
+
+  Worker = whereis(?WORKER(O1)),
+  StaleState = sys:get_state(Worker),
+
+  ecomet:edit_object(ecomet:open(O1), #{
+    <<".readgroups">> => [UG2]
+  }),
+
+  ?assertEqual([Delete], client_messages(Client1)),
+  ?assertEqual([Create], client_messages(Client2)),
+
+  sys:replace_state(Worker, fun(_State)-> StaleState end),
+
+  meck:new(ecomet, [passthrough]),
+
+  ?assertEqual(ok, ecomet_subscription_object:verify()),
+
+  ?assertEqual([Delete], client_messages(Client1)),
+  ?assertEqual([Create], client_messages(Client2)),
+  ?assertEqual([], client_messages(Admin)),
+
+  % The read groups are read only for the object that has the clients that are not admins
+  ?assertEqual(
+    [O1],
+    [
+      ecomet_object:get_oid(Object)
+      || {_PID, {ecomet, read_field, [Object, <<".readgroups">>]}, _Result} <- meck:history(ecomet)
+    ]
+  ),
+
+  meck:unload(ecomet),
+
+  #state{
+    objects = #{
+      O1 := #object{
+        clients = ObjectClients,
+        fields = Fields
+      }
+    }
+  } = sys:get_state(Worker),
+
+  ?assertEqual(
+    #{
+      Client1 => #o_client{
+        access = false,
+        subs = #{id_verify_object_rights => true}
+      },
+      Client2 => #o_client{
+        access = true,
+        subs = #{id_verify_object_rights => true}
+      }
+    },
+    ObjectClients
+  ),
+
+  ?assertEqual(
+    #{
+      <<"f1">> => <<"verify object rights f1">>
+    },
+    Fields
+  ),
+
+  % The state is actual, nobody is notified
+  ?assertEqual(ok, ecomet_subscription_object:verify()),
+
+  ?assertEqual([], client_messages(Client1)),
+  ?assertEqual([], client_messages(Client2)),
+  ?assertEqual([], client_messages(Admin)),
+
+  exit(Client1, stop),
+  exit(Client2, stop),
+  exit(Admin, stop),
+  timer:sleep(100),
+
+  ok.
+
 verify_query_add_test(Config)->
   P1 = ?GET(p1,Config),
 
@@ -5862,13 +8322,22 @@ verify_query_add_test(Config)->
   ?assertEqual(true, ecomet_resultset:contains(O, QuerySet1)),
 
   #object{
-    queries = ObjectQueries,
+    clients = ObjectClients,
     fields = #{
       <<"f1">> := <<"verify query add f1">>,
       <<"f2">> := <<"verify query add f2">>
     }
   } = maps:get(O, Objects1),
-  ?assertEqual(true, maps:is_key(QueryRef, ObjectQueries)),
+  % The subscription of the query is attached to the object again
+  ?assertEqual(
+    #{
+      Client => #o_client{
+        access = true,
+        subs = #{id_verify_query_add => true}
+      }
+    },
+    ObjectClients
+  ),
 
   exit(Client, stop),
   timer:sleep(100),
@@ -5968,8 +8437,9 @@ verify_query_delete_test(Config)->
 
   ok.
 
-% The rights of the object are stale in the state of the worker.
-% The clients of the query are notified according to the actual rights
+% The worker has missed the change of the rights of the object, the access of the clients
+% of the query is stale. The worker doesn't keep the rights of the object, it reads them
+% and notifies the clients according to their actual access
 verify_query_rights_test(Config)->
   P1 = ?GET(p1,Config),
 
@@ -6048,6 +8518,7 @@ verify_query_rights_test(Config)->
   #state{
     objects = #{
       O := #object{
+        clients = ObjectClients,
         fields = Fields
       }
     }
@@ -6055,7 +8526,20 @@ verify_query_rights_test(Config)->
 
   ?assertEqual(
     #{
-      <<".readgroups">> => [UG2],
+      Client1 => #o_client{
+        access = false,
+        subs = #{id_verify_query_rights => true}
+      },
+      Client2 => #o_client{
+        access = true,
+        subs = #{id_verify_query_rights => true}
+      }
+    },
+    ObjectClients
+  ),
+
+  ?assertEqual(
+    #{
       <<"f1">> => <<"verify query rights f1">>,
       <<"f2">> => <<"verify query rights f2">>
     },
