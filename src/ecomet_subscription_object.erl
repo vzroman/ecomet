@@ -58,15 +58,12 @@
 
 -record(object,{
   instance,
-  clients,
-  fields,
-  fields_ref
+  clients
 }).
 
 -record(query,{
   dbs,
   conditions,
-  fields,
   clients,
   set
 }).
@@ -102,6 +99,7 @@
 
 -record(notification,{
   oid,
+  instance,
   client_id,
   subs_id,
   actor,
@@ -447,8 +445,7 @@ add_query(
     Ref,
     Subscription = #subscribe{
       dbs = DBs,
-      conditions = Conditions,
-      deps = Fields
+      conditions = Conditions
     },
     Set0,
     State0 = #state{
@@ -460,7 +457,6 @@ add_query(
   Query0 = #query{
     dbs = DBs,
     conditions = Conditions,
-    fields = Fields,
     clients = #{},
     set = Set
   },
@@ -660,20 +656,14 @@ remove_client_from_query(
 add_query_sub(
     Ref,
     Subscription = #subscribe{
+      deps = Fields,
       read = Read,
       params = #{
         no_feedback := NoFeedback
       }
     },
-    State = #state{
-      queries = Queries
-    }
+    State
 )->
-  % The subscriptions of the query share its fields
-  #query{
-    fields = Fields
-  } = maps:get(Ref, Queries),
-
   Sub = #q_sub{
     fields = Fields,
     read = Read,
@@ -705,8 +695,7 @@ add_object_sub(
     Subscription = #subscribe{
       conditions = OID,
       client = ClientID,
-      id = SubsID,
-      deps = SubsFields
+      id = SubsID
     },
     State0 = #state{
       objects = Objects0
@@ -716,10 +705,8 @@ add_object_sub(
   %---------Update already existing object---------------
   Object0 = maps:get(OID, Objects0),
 
-  FieldCounts = subs_field_counts(SubsFields, OID),
-  Object1 = add_fields(FieldCounts, _UpdateFields = #{},Object0),
   UG = client_rights(Subscription, State0),
-  Object = add_object_client(ClientID, SubsID, UG, Object1),
+  Object = add_object_client(ClientID, SubsID, UG, Object0),
 
   Objects = Objects0#{
     OID => Object
@@ -733,16 +720,14 @@ init_object(
     Subscription = #subscribe{
       conditions = OID,
       client = ClientID,
-      id = SubsID,
-      deps = SubsFields
+      id = SubsID
     },
     State0 = #state{
       objects = Objects0
     }
 )->
   %---------Init new object---------------
-  FieldCounts = subs_field_counts(SubsFields, OID),
-  Object0 = init_new_object(OID, FieldCounts, _UpdateFields = #{}),
+  Object0 = init_new_object(Subscription, OID),
 
   UG = client_rights(Subscription, State0),
   Object = add_object_client(ClientID, SubsID, UG, Object0),
@@ -755,32 +740,28 @@ init_object(
     objects = Objects
   }.
 
-init_new_object(OID, FieldCounts, UpdateFields)->
+init_new_object(
+    #subscribe{
+      params = #{
+        stateless := true
+      }
+    },
+    OID
+)->
+  % The object of a stateless subscription is not checked
+  init_new_object(OID);
+init_new_object(_Subscription, OID)->
   case ecomet_object:exists(OID) of
     false -> throw({not_exists, OID});
     true -> ok
   end,
+  init_new_object(OID).
+
+init_new_object(OID)->
   Instance = ecomet_object:construct( OID ),
-  InitFields = maps:map(fun(_F, _Count)-> none end, FieldCounts),
-
-  Fields0 = maps:with(maps:keys(InitFields), UpdateFields),
-  Fields =
-    case maps:keys(InitFields) -- maps:keys(Fields0) of
-      [] ->
-        Fields0;
-      ToReadFields->
-        maps:merge(
-          ecomet:read_fields(Instance, maps:with(ToReadFields,InitFields)),
-          Fields0
-        )
-    end,
-
-  FieldsRef = FieldCounts,
 
   #object{
     instance = Instance,
-    fields = Fields,
-    fields_ref = FieldsRef,
     clients = #{}
   }.
 
@@ -796,16 +777,13 @@ remove_object_subscription(
   #client{
     subs = #{
       SubsID:=#o_sub{
-        fields = SubsFields,
         oid = OID
       }
     }
   } = maps:get(ClientID, Clients),
   Object0 = maps:get(OID, Objects0),
 
-  Object1 = remove_object_client(ClientID, SubsID, Object0),
-  FieldCounts = subs_field_counts(SubsFields, OID),
-  Object = remove_fields(FieldCounts, Object1),
+  Object = remove_object_client(ClientID, SubsID, Object0),
 
   Objects =
     case has_clients(Object) of
@@ -821,136 +799,6 @@ remove_object_subscription(
     objects = Objects
   }.
 
-
-add_fields(
-    FieldCounts,
-    UpdateFields,
-    Object0 = #object{
-      instance = Instance,
-      fields = Fields0,
-      fields_ref = FieldsRef0
-    }
-)->
-
-  Fields =
-    case maps:keys( FieldCounts ) -- maps:keys( Fields0 ) of
-      [] ->
-        Fields0;
-      NewFields->
-        Fields1 = maps:merge(Fields0, maps:with(NewFields, UpdateFields)),
-        case NewFields -- maps:keys(UpdateFields) of
-          []->
-            Fields1;
-          ToReadFields->
-            maps:merge(
-              Fields1,
-              ecomet_object:read_fields(Instance, ToReadFields)
-            )
-        end
-    end,
-
-  FieldsRef =
-    maps:fold(
-      fun(F, Count, Acc)->
-        Acc#{
-          F => maps:get(F, Acc, 0) + Count
-        }
-      end,
-      FieldsRef0,
-      FieldCounts
-    ),
-
-  Object0#object{
-    fields = Fields,
-    fields_ref = FieldsRef
-  }.
-
-remove_fields(
-    FieldCounts,
-    Object0 = #object{
-      fields = Fields0,
-      fields_ref = FieldsRef0
-    }
-)->
-
-  FieldsRef =
-    maps:fold(
-      fun(F, Count, Acc)->
-        case maps:find(F, Acc) of
-          {ok, Count0} when Count0 > Count ->
-            Acc#{ F => Count0 - Count };
-          {ok, _Count0} ->
-            maps:remove(F, Acc);
-          error ->
-            Acc
-        end
-      end,
-      FieldsRef0,
-      FieldCounts
-    ),
-
-  Fields = maps:with(maps:keys(FieldsRef), Fields0),
-  Object0#object{
-    fields = Fields,
-    fields_ref = FieldsRef
-  }.
-
-subs_field_counts(SubsFields, OID) when is_list(SubsFields)->
-  lists:foldl(
-    fun(F, Acc)->
-      Acc#{
-        F => 1
-      }
-    end,
-    #{},
-    real_subs_fields(SubsFields, OID)
-  ).
-
-real_subs_fields(SubsFields, OID)->
-  case lists:member('*', SubsFields) of
-    true ->
-      PatternID = ecomet_object:get_pattern_oid(OID),
-      AllFields = maps:keys(ecomet_pattern:get_fields(PatternID)),
-      ServiceFields = ecomet_object:service_fields(),
-      ordsets:from_list(AllFields ++ ServiceFields);
-    _->
-      ordsets:from_list([F || F <- SubsFields, is_binary(F)])
-  end.
-
-merge_field_counts(Counts1, Counts2)->
-  maps:fold(
-    fun(F, Count, Acc)->
-      Acc#{
-        F => maps:get(F, Acc, 0) + Count
-      }
-    end,
-    Counts1,
-    Counts2
-  ).
-
-% The fields are counted for each subscription of the query
-query_field_counts(
-    #query{
-      fields = SubsFields,
-      clients = QueryClients
-    },
-    OID
-)->
-  SubsCount =
-    maps:fold(
-      fun(_ClientID, ClientSubs, Acc)->
-        Acc + map_size(ClientSubs)
-      end,
-      0,
-      QueryClients
-    ),
-
-  maps:map(
-    fun(_F, Count)->
-      Count * SubsCount
-    end,
-    subs_field_counts(SubsFields, OID)
-  ).
 
 add_object_client(
     ClientID,
@@ -1178,11 +1026,12 @@ init_subscription(
     #subscribe{
       client = ClientID,
       id = SubsID,
+      deps = SubsFields,
       read = Read
     },
     OID,
     #object{
-      fields = Fields,
+      instance = Instance,
       clients = ObjectClients
     }
 )->
@@ -1195,12 +1044,12 @@ init_subscription(
       % Send create to the client
       send_notification(#notification{
         oid = OID,
+        instance = Instance,
         client_id = ClientID,
         subs_id = SubsID,
-        action = create,
-        read = Read,
-        fields = Fields
-
+        action = init,
+        subs_fields = SubsFields,
+        read = Read
       });
     true->
       ignore
@@ -1212,7 +1061,6 @@ add_query_to_objects(
       id = SubsID
     },
     #query{
-      fields = SubsFields,
       set = Set
     } = Query0,
     State = #state{
@@ -1225,15 +1073,14 @@ add_query_to_objects(
   ecomet_resultset:foldl(
     fun(OID, {AccObjects0, AccQuery0})->
       try
-        FieldCounts = subs_field_counts(SubsFields, OID),
-        Object1 =
+        Object0 =
           case AccObjects0 of
-            #{ OID := Object0 }->
-              add_fields(FieldCounts, _UpdateFields = #{}, Object0);
+            #{ OID := ExistingObject }->
+              ExistingObject;
             _->
-              init_new_object(OID, FieldCounts, _UpdateFields = #{})
+              init_new_object(Subscription, OID)
           end,
-        add_query_client_to_object(ClientID, SubsID, UG, NewClients, Object1)
+        add_query_client_to_object(ClientID, SubsID, UG, NewClients, Object0)
       of
         Object->
           % The object is initialized, the failed create is not a reason to ignore it
@@ -1261,7 +1108,6 @@ add_query_client_to_objects(
       id = SubsID
     },
     #query{
-      fields = SubsFields,
       set = Set
     },
     State = #state{
@@ -1274,9 +1120,7 @@ add_query_client_to_objects(
   ecomet_resultset:foldl(
     fun(OID, Acc)->
       Object0 = maps:get(OID, Acc),
-      FieldCounts = subs_field_counts(SubsFields, OID),
-      Object1 = add_fields(FieldCounts, _UpdateFields = #{}, Object0),
-      Object = add_query_client_to_object(ClientID, SubsID, UG, NewClients, Object1),
+      Object = add_query_client_to_object(ClientID, SubsID, UG, NewClients, Object0),
       init_subscription(Subscription, OID, Object),
       Acc#{
         OID => Object
@@ -1290,7 +1134,6 @@ remove_query_client_from_objects(
     ClientID,
     SubsID,
     #query{
-      fields = SubsFields,
       set = Set
     },
     Objects0
@@ -1299,9 +1142,7 @@ remove_query_client_from_objects(
     fun(OID, Acc)->
       case Acc of
         #{ OID := Object0 }->
-          Object1 = remove_object_client(ClientID, SubsID, Object0),
-          FieldCounts = subs_field_counts(SubsFields, OID),
-          Object = remove_fields(FieldCounts, Object1),
+          Object = remove_object_client(ClientID, SubsID, Object0),
           case has_clients(Object) of
             true ->
               Acc#{
@@ -1404,15 +1245,6 @@ object_access(is_admin, _Object)->
 object_access(
     UG,
     #object{
-      fields = #{
-        <<".readgroups">> := RG
-      }
-    }
-)->
-  check_access(UG, RG);
-object_access(
-    UG,
-    #object{
       instance = Object
     }
 )->
@@ -1447,7 +1279,8 @@ has_clients(#query{
 notify(
     Log = #{
       action := light_update,
-      oid := OID
+      oid := OID,
+      fields := Fields
     },
     State0 = #state{
       objects = Objects
@@ -1456,7 +1289,7 @@ notify(
   State =
     case maps:is_key(OID, Objects) of
       true ->
-        notify_update(Log, State0);
+        notify_update(Log, Fields, State0);
       _->
         State0
     end,
@@ -1531,7 +1364,7 @@ notify(
   State2 =
     case maps:is_key(OID, Objects1) of
       true ->
-        notify_update(Log, State1);
+        notify_update(Log, Fields, State1);
       _->
         State1
     end,
@@ -1554,7 +1387,8 @@ notify(
     objects = Objects
   },
 
-  LogCreate = Log#{ action => create },
+  % The create takes the full fields of the object
+  LogCreate = Log#{ action => create, fields => Fields },
   queries_notify(Add, LogCreate, State),
 
   State;
@@ -1572,7 +1406,7 @@ notify(
     #{
       OID := Object
     }->
-      clients_notify(Log, Object, State0),
+      clients_notify(Log, _Fields = #{}, Object, State0),
 
       State1 = delete_object_from_queries(Object, State0),
       State = delete_object_from_clients(Object, State1),
@@ -1596,29 +1430,22 @@ notify_update(
         <<".readgroups">> := RG
       }
     },
+    Fields,
     State0 = #state{
       objects = Objects0,
       clients = Clients
     }
 )->
   Object0 = #object{
-    fields = Fields0,
+    instance = Instance,
     clients = ObjectClients0
   }= maps:get(OID, Objects0),
-
-  Fields = maps:merge(
-    Fields0,
-    maps:with(maps:keys(Fields0), ObjectUpdates)
-  ),
-
-  Object1 = Object0#object{
-    fields = Fields
-  },
 
   Updates = ordsets:from_list(maps:keys(ObjectUpdates)),
 
   Notification0 = #notification{
     oid = OID,
+    instance = Instance,
     actor = Actor,
     action = Action,
     updates = Updates,
@@ -1680,7 +1507,7 @@ notify_update(
       ObjectClients0
     ),
 
-  Object = Object1#object{
+  Object = Object0#object{
     clients = ObjectClients
   },
 
@@ -1697,41 +1524,19 @@ notify_update(
 %-------------------------------------------------
 notify_update(
     Log = #{
-      oid := OID,
-      fields := FieldsUpdates
+      oid := OID
     },
-    State0 = #state{
-      objects = Objects0
+    Fields,
+    State = #state{
+      objects = Objects
     }
 )->
 
-  Object0 = #object{
-    fields = Fields0
-  } = maps:get(OID, Objects0),
+  Object = maps:get(OID, Objects),
 
-  case maps:with(maps:keys(Fields0), FieldsUpdates) of
-    CachedUpdates when map_size(CachedUpdates) > 0 ->
-      Fields = maps:merge(Fields0, CachedUpdates),
+  clients_notify(Log, Fields, Object, State),
 
-      Object = Object0#object{
-        fields = Fields
-      },
-
-      Objects = Objects0#{
-        OID => Object
-      },
-
-      State = State0#state{
-        objects = Objects
-      },
-
-      clients_notify(Log, Object, State),
-
-      State;
-    _->
-      % The commit changes no cached field
-      State0
-  end.
+  State.
 
 clients_notify(
     Log = #{
@@ -1739,9 +1544,10 @@ clients_notify(
       self := Actor,
       action := Action
     },
+    Fields,
     #object{
-      clients = ObjectClients,
-      fields = Fields
+      instance = Instance,
+      clients = ObjectClients
     },
     #state{
       clients = Clients
@@ -1757,6 +1563,7 @@ clients_notify(
 
   Notification = #notification{
     oid = OID,
+    instance = Instance,
     actor = Actor,
     action = Action,
     updates = Updates,
@@ -1823,6 +1630,7 @@ subscription_params(
 
 send_notification(#notification{
   oid = OID,
+  instance = Instance,
   client_id = ClientID,
   subs_id = SubsID,
   actor = Actor,
@@ -1837,37 +1645,67 @@ send_notification(#notification{
     ClientID =:= Actor, NoFeedback =:= true->
       ignore;
     true->
-      if
-        Action=:=light_update; Action =:= update ->
-          SubscriptionUpdates =
-            case ordsets:is_element('*', SubsFields) of
+      % The failed notification is skipped, the other subscriptions are not affected
+      try
+        if
+          Action=:=light_update; Action =:= update ->
+            SubscriptionUpdates =
+              case ordsets:is_element('*', SubsFields) of
+                true ->
+                  Updates;
+                _->
+                  ordsets:intersection(Updates, SubsFields)
+              end,
+            if
+              length(SubscriptionUpdates) > 0->
+                Update = Read( Updates, Fields#{ <<".object">> => Instance } ),
+                catch ClientID ! ?SUBSCRIPTION(SubsID, update, OID, Update);
               true ->
-                Updates;
-              _->
-                ordsets:intersection(Updates, SubsFields)
-            end,
-          if
-            length(SubscriptionUpdates) > 0->
-              Update = Read( Updates, Fields ),
-              catch ClientID ! ?SUBSCRIPTION(SubsID, update, OID, Update);
-            true ->
-              ignore
-          end;
-        Action =:= create ->
-          AllFields = ordsets:from_list(maps:keys(Fields)),
-          Update = Read(AllFields, Fields),
-          catch ClientID ! ?SUBSCRIPTION(SubsID, create, OID, Update);
-        Action =:= delete ->
-          catch ClientID ! ?SUBSCRIPTION(SubsID, delete, OID, #{})
+                ignore
+            end;
+          Action =:= create ->
+            Update = Read(SubsFields, Fields#{ <<".object">> => Instance }),
+            catch ClientID ! ?SUBSCRIPTION(SubsID, create, OID, Update);
+          Action =:= init ->
+            % The create at subscribe time, the fields are read from the storage
+            InitFields = read_subs_fields(Instance, SubsFields),
+            Update = Read(SubsFields, InitFields#{ <<".object">> => Instance }),
+            catch ClientID ! ?SUBSCRIPTION(SubsID, create, OID, Update);
+          Action =:= refresh ->
+            % The update with all the fields of the subscription, it is not sent if it is empty
+            Update = Read(SubsFields, Fields#{ <<".object">> => Instance }),
+            if
+              map_size(Update) > 0->
+                catch ClientID ! ?SUBSCRIPTION(SubsID, update, OID, Update);
+              true ->
+                ignore
+            end;
+          Action =:= delete ->
+            catch ClientID ! ?SUBSCRIPTION(SubsID, delete, OID, #{})
+        end
+      catch
+        _:E:S->
+          ?LOGERROR(
+            "~p notification ~p error: client ~p, subscription ~p, error ~p, stack ~p",
+            [OID,Action,ClientID,SubsID,E,S]
+          )
       end
   end,
   ok.
+
+% The fields that the subscription takes for the create at subscribe time
+read_subs_fields(_Instance, [])->
+  #{};
+read_subs_fields(Instance, ['*'])->
+  ecomet_object:read_all(Instance);
+read_subs_fields(Instance, SubsFields)->
+  ecomet_object:read_fields(Instance, SubsFields).
 
 
 % NotifyQueries is a map keyed by query refs, the values are ignored
 queries_notify(
     NotifyQueries,
-    #{
+    Log = #{
       oid := OID,
       self := Actor,
       action := Action
@@ -1881,11 +1719,15 @@ queries_notify(
 
   case maps:get(OID, Objects, undefined) of
     #object{
-      clients = ObjectClients,
-      fields = Fields
+      instance = Instance,
+      clients = ObjectClients
     }->
+      % The log of the create carries the full fields of the object
+      Fields = maps:get(fields, Log, #{}),
+
       Notification = #notification{
         oid = OID,
+        instance = Instance,
         actor = Actor,
         action = Action,
         fields = Fields
@@ -1975,21 +1817,12 @@ add_queries_to_object(
       clients = Clients
     }
 ) when map_size(AddQueries) > 0->
-  FieldCounts =
-    maps:fold(
-      fun(_Ref, Query, Acc)->
-        merge_field_counts(Acc, query_field_counts(Query, OID))
-      end,
-      #{},
-      AddQueries
-    ),
-
   Object0 =
     case Objects0 of
       #{OID := ExistingObject} ->
-        add_fields(FieldCounts, UpdateFields, ExistingObject);
+        ExistingObject;
       _->
-        init_new_object(OID, FieldCounts, UpdateFields)
+        init_new_object(OID)
     end,
 
   % UpdateFields are the full fields of the object, they give the access
@@ -2066,26 +1899,16 @@ remove_queries_from_object(
 ) when map_size(RemoveQueries) > 0->
   case Objects0 of
     #{OID := Object0}->
-      FieldCounts =
-        maps:fold(
-          fun(_Ref, Query, Acc)->
-            merge_field_counts(Acc, query_field_counts(Query, OID))
-          end,
-          #{},
-          RemoveQueries
-        ),
-      Object1 = remove_fields(FieldCounts, Object0),
-
       ObjectClients =
         maps:fold(
           fun(_Ref, #query{clients = QueryClients}, Acc)->
             remove_query_clients(QueryClients, Acc)
           end,
-          Object1#object.clients,
+          Object0#object.clients,
           RemoveQueries
         ),
 
-      Object = Object1#object{
+      Object = Object0#object{
         clients = ObjectClients
       },
       case has_clients(Object) of
@@ -2406,72 +2229,30 @@ verify_objects(State0 = #state{objects = Objects})->
 
 verify_object_state(
     OID,
-    #object{
-      instance = Object,
-      fields = Fields
-    },
+    Object,
     State0
 )->
   case ecomet_object:exists(OID) of
     true ->
-      State1 = verify_object_fields(OID, Object, Fields, State0),
-      verify_object_access(OID, State1);
+      verify_object_access(OID, Object, State0);
     _->
       ?LOGDEBUG("subscription object verification delete object ~p",[OID]),
       notify(#{oid => OID, self => undefined, action => delete}, State0)
   end.
 
-verify_object_fields(_OID, _Object, Fields, State0) when map_size(Fields) =:= 0->
-  % No field is cached, nothing to read
-  State0;
-verify_object_fields(OID, Object, Fields, State0)->
-  ActualFields = ecomet_object:read_fields(Object, maps:keys(Fields)),
-  ChangedFields =
-    maps:fold(
-      fun(Field, ActualValue, Acc)->
-        case maps:get(Field, Fields) of
-          ActualValue ->
-            Acc;
-          _StaleValue ->
-            Acc#{
-              Field => ActualValue
-            }
-        end
-      end,
-      #{},
-      ActualFields
-    ),
-  case map_size(ChangedFields) of
-    0 ->
-      State0;
-    _->
-      ?LOGDEBUG(
-        "subscription object verification update object ~p fields ~p",
-        [OID, maps:keys(ChangedFields)]
-      ),
-      notify(#{
-        oid => OID,
-        self => undefined,
-        action => light_update,
-        fields => ChangedFields
-      }, State0)
-  end.
-
-% The object's .readgroups can be not cached, a missed change of them is found
-% only by the actual access of the clients
+% The missed updates are not known: the access of the clients is recomputed,
+% the clients that keep it take all the fields of their subscriptions
 verify_object_access(
     OID,
+    Object0 = #object{
+      instance = Instance,
+      clients = ObjectClients0
+    },
     State0 = #state{
       objects = Objects0,
       clients = Clients
     }
 )->
-  Object0 = #object{
-    instance = Instance,
-    fields = Fields,
-    clients = ObjectClients0
-  } = maps:get(OID, Objects0),
-
   % Admins have access to any object
   Users =
     maps:filter(
@@ -2484,13 +2265,25 @@ verify_object_access(
       ObjectClients0
     ),
 
+  % One read for .readgroups and for the fields of the subscriptions
+  SubsFields = object_subs_fields(OID, ObjectClients0, Clients),
+  ReadFields =
+    if
+      map_size(Users) > 0 ->
+        ordsets:add_element(<<".readgroups">>, SubsFields);
+      true ->
+        SubsFields
+    end,
+
   if
-    map_size(Users) > 0 ->
-      {ok,RG} = ecomet:read_field(Instance,<<".readgroups">>),
+    length(ReadFields) > 0 ->
+      ActualFields = ecomet_object:read_fields(Instance, ReadFields),
+      RG = maps:get(<<".readgroups">>, ActualFields, none),
 
       Notification = #notification{
         oid = OID,
-        fields = Fields
+        instance = Instance,
+        fields = ActualFields
       },
 
       ObjectClients =
@@ -2507,6 +2300,15 @@ verify_object_access(
               rights = UG
             } = maps:get(ClientID, Clients),
             case check_access(UG, RG) of
+              true when HasAccess0 =:= true ->
+                % The client keeps the access, its subscriptions take all their fields
+                subs_notify(
+                  Notification#notification{action = refresh},
+                  ClientID,
+                  ClientObjectSubs,
+                  Clients
+                ),
+                Acc;
               HasAccess0 ->
                 Acc;
               HasAccess ->
@@ -2534,7 +2336,7 @@ verify_object_access(
             end
           end,
           ObjectClients0,
-          Users
+          ObjectClients0
         ),
 
       Object = Object0#object{
@@ -2550,4 +2352,38 @@ verify_object_access(
       };
     true ->
       State0
+  end.
+
+% The fields of all the subscriptions of the object
+object_subs_fields(
+    OID,
+    ObjectClients,
+    Clients
+)->
+  SubsFields =
+    maps:fold(
+      fun(ClientID, #o_client{subs = Subs}, ClientsAcc)->
+        #client{
+          subs = ClientSubs
+        } = maps:get(ClientID, Clients),
+        maps:fold(
+          fun(SubsID, _, Acc)->
+            {Fields, _Read, _NoFeedback} = subscription_params(maps:get(SubsID, ClientSubs)),
+            ordsets:union(Acc, Fields)
+          end,
+          ClientsAcc,
+          Subs
+        )
+      end,
+      [],
+      ObjectClients
+    ),
+
+  case ordsets:is_element('*', SubsFields) of
+    true ->
+      % A subscription to all fields takes the fields of the pattern
+      PatternID = ecomet_object:get_pattern_oid(OID),
+      ordsets:from_list(maps:keys(ecomet_pattern:get_fields(PatternID)));
+    _->
+      SubsFields
   end.

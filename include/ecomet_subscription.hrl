@@ -43,7 +43,6 @@
 
 -record(query_id,{
   dbs,
-  fields,
   conditions
 }).
 

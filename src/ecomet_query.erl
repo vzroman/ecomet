@@ -278,7 +278,7 @@ compile_subscribe_read(['*'],Formatter) when is_function(Formatter,2)->
         Updates
       )
     end,
-  {['*'], Read};
+  {['*'], subscribe_read_all(Read)};
 compile_subscribe_read(['*'],_Formatter)->
   Read =
     fun(Updates, FieldsValues)->
@@ -295,7 +295,7 @@ compile_subscribe_read(['*'],_Formatter)->
         Updates
       )
     end,
-  { ['*'], Read };
+  { ['*'], subscribe_read_all(Read) };
 
 compile_subscribe_read(Fields,Formatter)->
 
@@ -320,7 +320,59 @@ compile_subscribe_read(Fields,Formatter)->
         end
       end,#{},ReadMap)
     end,
-  { Deps, Read }.
+
+  % The values can lack only .oid, .path and the arguments of the fields
+  % that take more than one argument, .object is not counted
+  NeedArgs =
+    maps:fold(fun(_,#field{value = #get{args = Args}},Acc)->
+      Acc orelse length(Args--[<<".object">>])>1 orelse Args--[<<".oid">>,<<".path">>]=/=Args
+    end,false,ReadMap),
+
+  if
+    NeedArgs->
+      ReadArgs =
+        fun(Updates, FieldsValues)->
+          % The arguments of the fields that have to be recalculated
+          Args =
+            maps:fold(fun(_,#field{value = #get{args = FieldArgs}},Acc)->
+              case ordsets:intersection(Updates, FieldArgs) of
+                []->Acc;
+                _->ordsets:union( Acc, FieldArgs )
+              end
+            end,[],ReadMap),
+          Read(Updates, subscribe_read_args(Args, Updates, FieldsValues))
+        end,
+      { Deps, ReadArgs };
+    true->
+      { Deps, Read }
+  end.
+
+% The create of the subscription to all fields lists the fields of the pattern
+% and the service fields
+subscribe_read_all(Read)->
+  fun
+    (['*'], #{<<".object">>:=Object}=FieldsValues)->
+      PatternFields = maps:keys(ecomet_pattern:get_fields(ecomet_object:get_pattern_oid(Object))),
+      ServiceFields = ecomet_object:service_fields(),
+      AllFields = PatternFields++ServiceFields,
+      Read(AllFields, subscribe_read_args(ServiceFields, AllFields, FieldsValues));
+    (Updates, FieldsValues)->
+      Read(Updates, FieldsValues)
+  end.
+
+% One read for all the arguments that are not in the values: .oid and .path are
+% computed from the object, the others are read from the storage.
+% The updated arguments are not read, the object has no values for them
+subscribe_read_args(Args, Updates, #{<<".object">>:=Object}=FieldsValues)->
+  ToRead =
+    [A||A<-Args,
+      not maps:is_key(A,FieldsValues),
+      (A=:=<<".oid">>) orelse (A=:=<<".path">>) orelse not lists:member(A,Updates)
+    ],
+  case ToRead of
+    []->FieldsValues;
+    _->maps:merge(FieldsValues,ecomet_object:read_fields(Object,ToRead))
+  end.
 
 
 unsubscribe(ID)->

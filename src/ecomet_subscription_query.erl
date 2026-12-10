@@ -69,7 +69,6 @@
 
 -define(key(S),#query_id{
   dbs = S#subscribe.dbs,
-  fields = S#subscribe.deps,
   conditions = S#subscribe.conditions
 }).
 

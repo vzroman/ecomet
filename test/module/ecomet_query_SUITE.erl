@@ -42,6 +42,18 @@
   get_count/1
 ]).
 
+%% Subscribe read
+-export([
+  subscribe_read_value/1,
+  subscribe_read_service/1,
+  subscribe_read_none/1,
+  subscribe_read_storage/1,
+  subscribe_read_oid/1,
+  subscribe_read_all/1,
+  subscribe_read_fields/1,
+  subscribe_read_args/1
+]).
+
 %% GET util
 -export([
   get_alias/1,
@@ -94,6 +106,7 @@
 all()->
   [
     {group,optimized_seacrh},
+    {group,subscribe_read},
     {group,get_util},
     {group,get_util_grouping},
     {group,search},
@@ -109,6 +122,19 @@ groups()->
         get_rs,
         get_oid,
         get_count
+      ]
+    },
+    {subscribe_read,
+      [sequence],
+      [
+        subscribe_read_value,
+        subscribe_read_service,
+        subscribe_read_none,
+        subscribe_read_storage,
+        subscribe_read_oid,
+        subscribe_read_all,
+        subscribe_read_fields,
+        subscribe_read_args
       ]
     },
     {get_util,
@@ -169,6 +195,7 @@ groups()->
 
 init_per_suite(Config)->
   ?BACKEND_INIT(),
+  ecomet_user:on_init_state(),
 
   % Build patterns
   FolderOID={2,1000},
@@ -444,6 +471,357 @@ get_count(Config)->
       {<<"string3">>,'=',<<"value1">>}
     ]}
   ]}).
+
+%%----------------------------------------------------------------------
+%%  SUBSCRIBE READ
+%%----------------------------------------------------------------------
+% The object that the reads are checked on. It has the values in the storage
+% and it is in the real folder, its path can be computed
+subscribe_read_object(Config,Name)->
+  PatternID1=?config(pattern_id1,Config),
+  ecomet:create_object(#{
+    <<".name">> => Name,
+    <<".folder">> => ?OID(<<"/root">>),
+    <<".pattern">> => PatternID1,
+    <<".ts">>=>ecomet_lib:log_ts(),
+    <<"field1">> => <<"stored1">>,
+    <<"field2">> => <<"stored2">>,
+    <<"field4">> => <<"stored4">>
+  }).
+
+% Rule 1. The argument that the values have is taken from there
+subscribe_read_value(Config)->
+  ecomet_user:on_init_state(),
+  OID=?OID(subscribe_read_object(Config,<<"subscribe_read_value">>)),
+  Object=ecomet_object:construct(OID),
+
+  ConcatFun=
+    fun([V1,V2])-><<V1/binary,V2/binary>> end,
+  {Deps,Read}=ecomet_query:compile_subscribe_read([
+    <<".oid">>,
+    <<".path">>,
+    <<"field1">>,
+    {<<"concat">>,{ConcatFun,[<<"field1">>,<<"field2">>]}}
+  ],undefined),
+  [<<".oid">>,<<".path">>,<<"field1">>,<<"field2">>]=Deps,
+
+  meck:new(ecomet_object, [passthrough]),
+
+  %--------Update---------------------------
+  % The storage has other values for the both arguments
+  Update=#{
+    <<"field1">>=><<"value1">>,
+    <<"concat">>=><<"value1value2">>
+  },
+  Update=Read([<<"field1">>],#{
+    <<".object">>=>Object,
+    <<"field1">>=><<"value1">>,
+    <<"field2">>=><<"value2">>
+  }),
+
+  %--------Create---------------------------
+  % The service fields are not computed if the values have them
+  Create=#{
+    <<".oid">>=>oid_value,
+    <<".path">>=>path_value,
+    <<"field1">>=><<"value1">>,
+    <<"concat">>=><<"value1value2">>
+  },
+  Create=Read(Deps,#{
+    <<".object">>=>Object,
+    <<".oid">>=>oid_value,
+    <<".path">>=>path_value,
+    <<"field1">>=><<"value1">>,
+    <<"field2">>=><<"value2">>
+  }),
+
+  % The storage is not asked
+  0=meck:num_calls(ecomet_object,read_fields,'_'),
+
+  meck:unload(ecomet_object),
+
+  ok=ecomet:delete_object(ecomet:open(OID)),
+  ok.
+
+% Rule 2. .oid and .path are computed from the object
+subscribe_read_service(Config)->
+  ecomet_user:on_init_state(),
+  OID=?OID(subscribe_read_object(Config,<<"subscribe_read_service">>)),
+  Object=ecomet_object:construct(OID),
+
+  {Deps,Read}=ecomet_query:compile_subscribe_read([<<".oid">>,<<".path">>,<<"field1">>],undefined),
+  [<<".oid">>,<<".path">>,<<"field1">>]=Deps,
+
+  meck:new(ecomet_object, [passthrough]),
+
+  %--------Create---------------------------
+  Create=#{
+    <<".oid">>=>OID,
+    <<".path">>=><<"/root/subscribe_read_service">>,
+    <<"field1">>=><<"value1">>
+  },
+  Create=Read(Deps,#{<<".object">>=>Object,<<"field1">>=><<"value1">>}),
+
+  % It is one call for the both of them.
+  % To build the path the object reads its folder and name by itself
+  [
+    [Object,[<<".folder">>,<<".name">>]],
+    [Object,[<<".oid">>,<<".path">>]]
+  ]=[Args||{_,{ecomet_object,read_fields,Args},_}<-meck:history(ecomet_object)],
+
+  %--------Update---------------------------
+  % The service fields are not updated, they are not computed
+  meck:reset(ecomet_object),
+  Update=#{<<"field1">>=><<"value2">>},
+  Update=Read([<<"field1">>],#{<<".object">>=>Object,<<"field1">>=><<"value2">>}),
+  0=meck:num_calls(ecomet_object,read_fields,'_'),
+
+  meck:unload(ecomet_object),
+
+  ok=ecomet:delete_object(ecomet:open(OID)),
+  ok.
+
+% Rule 3. The argument that is updated and has no value is none,
+% it is undefined_field if the pattern doesn't have it
+subscribe_read_none(Config)->
+  ecomet_user:on_init_state(),
+  OID=?OID(subscribe_read_object(Config,<<"subscribe_read_none">>)),
+  Object=ecomet_object:construct(OID),
+
+  ArgsFun=
+    fun(Args)->Args end,
+  {Deps,Read}=ecomet_query:compile_subscribe_read([
+    <<"field1">>,
+    <<"no_field">>,
+    {<<"args">>,{ArgsFun,[<<"field1">>,<<"field2">>,<<"no_field">>]}}
+  ],undefined),
+  [<<"field1">>,<<"field2">>,<<"no_field">>]=Deps,
+
+  meck:new(ecomet_object, [passthrough]),
+
+  % The storage has the values for field1 and field2, it is not asked
+  Create=#{
+    <<"field1">>=>none,
+    <<"no_field">>=>undefined_field,
+    <<"args">>=>[none,none,undefined_field]
+  },
+  Create=Read(Deps,#{<<".object">>=>Object}),
+  0=meck:num_calls(ecomet_object,read_fields,'_'),
+
+  meck:unload(ecomet_object),
+
+  ok=ecomet:delete_object(ecomet:open(OID)),
+  ok.
+
+% Rule 4. The argument that is neither in the values nor updated is read from the storage
+subscribe_read_storage(Config)->
+  ecomet_user:on_init_state(),
+  OID=?OID(subscribe_read_object(Config,<<"subscribe_read_storage">>)),
+  Object=ecomet_object:construct(OID),
+
+  ConcatFun=
+    fun([V1,V2])-><<V1/binary,V2/binary>> end,
+  {Deps,Read}=ecomet_query:compile_subscribe_read([
+    {<<"concat">>,{ConcatFun,[<<"field1">>,<<"field2">>]}}
+  ],undefined),
+  [<<"field1">>,<<"field2">>]=Deps,
+
+  meck:new(ecomet_object, [passthrough]),
+
+  %--------The first argument is updated---------
+  Update1=#{<<"concat">>=><<"value1stored2">>},
+  Update1=Read([<<"field1">>],#{<<".object">>=>Object,<<"field1">>=><<"value1">>}),
+  [[Object,[<<"field2">>]]]=
+    [Args||{_,{ecomet_object,read_fields,Args},_}<-meck:history(ecomet_object)],
+
+  %--------The second argument is updated--------
+  meck:reset(ecomet_object),
+  Update2=#{<<"concat">>=><<"stored1value2">>},
+  Update2=Read([<<"field2">>],#{<<".object">>=>Object,<<"field2">>=><<"value2">>}),
+  [[Object,[<<"field1">>]]]=
+    [Args||{_,{ecomet_object,read_fields,Args},_}<-meck:history(ecomet_object)],
+
+  meck:unload(ecomet_object),
+
+  ok=ecomet:delete_object(ecomet:open(OID)),
+  ok.
+
+% [<<".oid">>]. The subscription has no fields to read
+subscribe_read_oid(_Config)->
+  ecomet_user:on_init_state(),
+
+  {[],Read1}=ecomet_query:compile_subscribe_read([<<".oid">>],undefined),
+  0=map_size(Read1([],#{})),
+  0=map_size(Read1([<<"field1">>],#{<<"field1">>=><<"value1">>})),
+
+  {[],Read2}=ecomet_query:compile_subscribe_read([<<".oid">>],fun ecomet_types:to_string/2),
+  0=map_size(Read2([],#{})),
+  ok.
+
+% ['*']. The subscription to all fields
+subscribe_read_all(Config)->
+  ecomet_user:on_init_state(),
+  PatternID1=?config(pattern_id1,Config),
+  OID=?OID(subscribe_read_object(Config,<<"subscribe_read_all">>)),
+  Object=ecomet_object:construct(OID),
+
+  AllFields=lists:sort(maps:keys(ecomet_pattern:get_fields(PatternID1))++ecomet_object:service_fields()),
+
+  {['*'],Read}=ecomet_query:compile_subscribe_read(['*'],undefined),
+
+  %--------Create---------------------------
+  % All the fields of the pattern and the service fields
+  Create=Read(['*'],#{<<".object">>=>Object,<<"field1">>=><<"value1">>}),
+  AllFields=lists:sort(maps:keys(Create)),
+  #{
+    <<"field1">>:=<<"value1">>,
+    <<".oid">>:=OID,
+    <<".path">>:=<<"/root/subscribe_read_all">>,
+    <<".object">>:=Object
+  }=Create,
+  % The fields of the pattern that the values don't have are none, the storage is not asked
+  [none]=lists:usort(maps:values(maps:without([<<"field1">>,<<".oid">>,<<".path">>,<<".object">>],Create))),
+
+  %--------Update---------------------------
+  % The updated fields as they are, the pattern is not checked
+  Update=#{<<"field1">>=><<"value2">>,<<"new_field">>=>new_value},
+  Update=Read([<<"field1">>,<<"new_field">>],#{
+    <<".object">>=>Object,
+    <<"field1">>=><<"value2">>,
+    <<"new_field">>=>new_value
+  }),
+
+  %--------Format---------------------------
+  {['*'],ReadFormat}=ecomet_query:compile_subscribe_read(['*'],fun ecomet_types:to_string/2),
+
+  CreateFormat=ReadFormat(['*'],#{<<".object">>=>Object,<<"integer">>=>5}),
+  AllFields=lists:sort(maps:keys(CreateFormat)),
+  #{
+    <<"integer">>:=<<"5">>,
+    <<"field1">>:=<<"none">>,
+    <<".oid">>:=OID,
+    <<".path">>:=<<"/root/subscribe_read_all">>
+  }=CreateFormat,
+
+  UpdateFormat=#{<<"integer">>=><<"6">>},
+  UpdateFormat=ReadFormat([<<"integer">>],#{<<".object">>=>Object,<<"integer">>=>6}),
+
+  ok=ecomet:delete_object(ecomet:open(OID)),
+  ok.
+
+% The fields that take one argument and no service fields. The read has no call to the storage
+subscribe_read_fields(Config)->
+  ecomet_user:on_init_state(),
+  OID=?OID(subscribe_read_object(Config,<<"subscribe_read_fields">>)),
+  Object=ecomet_object:construct(OID),
+
+  TupleFun=
+    fun([V])->{V} end,
+  {Deps,Read}=ecomet_query:compile_subscribe_read([
+    <<"field1">>,
+    {<<"alias2">>,<<"field2">>},
+    {<<"tuple1">>,{TupleFun,[<<"field1">>]}},
+    <<"no_field">>
+  ],undefined),
+  [<<"field1">>,<<"field2">>,<<"no_field">>]=Deps,
+
+  meck:new(ecomet_object, [passthrough]),
+
+  %--------Update---------------------------
+  Update=#{
+    <<"field1">>=><<"value1">>,
+    <<"tuple1">>=>{<<"value1">>}
+  },
+  Update=Read([<<"field1">>],#{<<".object">>=>Object,<<"field1">>=><<"value1">>}),
+
+  %--------Create---------------------------
+  % The storage has the value for field2, the values don't
+  Create=#{
+    <<"field1">>=><<"value1">>,
+    <<"alias2">>=>none,
+    <<"tuple1">>=>{<<"value1">>},
+    <<"no_field">>=>undefined_field
+  },
+  Create=Read(Deps,#{<<".object">>=>Object,<<"field1">>=><<"value1">>}),
+
+  %--------Format---------------------------
+  % The object is needed for the types of the fields, it is not counted as an argument
+  {DepsFormat,ReadFormat}=ecomet_query:compile_subscribe_read([<<"integer">>,<<"field2">>],fun ecomet_types:to_string/2),
+  [<<".object">>,<<"field2">>,<<"integer">>]=DepsFormat,
+
+  UpdateFormat=#{<<"integer">>=><<"5">>},
+  UpdateFormat=ReadFormat([<<"integer">>],#{<<".object">>=>Object,<<"integer">>=>5}),
+
+  CreateFormat=#{<<"integer">>=><<"5">>,<<"field2">>=><<"none">>},
+  CreateFormat=ReadFormat(DepsFormat,#{<<".object">>=>Object,<<"integer">>=>5}),
+
+  % The storage is not asked
+  0=meck:num_calls(ecomet_object,read_field,'_'),
+  0=meck:num_calls(ecomet_object,read_fields,'_'),
+  0=meck:num_calls(ecomet_object,read_all,'_'),
+
+  meck:unload(ecomet_object),
+
+  ok=ecomet:delete_object(ecomet:open(OID)),
+  ok.
+
+% The fields that take several arguments or the service fields. The arguments
+% that the values don't have are taken with one call for the whole read
+subscribe_read_args(Config)->
+  ecomet_user:on_init_state(),
+  OID=?OID(subscribe_read_object(Config,<<"subscribe_read_args">>)),
+  Object=ecomet_object:construct(OID),
+
+  ArgsFun=
+    fun(Args)->Args end,
+  {Deps,Read}=ecomet_query:compile_subscribe_read([
+    {<<"args1">>,{ArgsFun,[<<".path">>,<<"field1">>,<<"field2">>]}},
+    {<<"args2">>,{ArgsFun,[<<"field1">>,<<"field4">>]}},
+    <<"field3">>
+  ],undefined),
+  [<<".path">>,<<"field1">>,<<"field2">>,<<"field3">>,<<"field4">>]=Deps,
+
+  meck:new(ecomet_object, [passthrough]),
+
+  %--------Update of the argument of the both functions---------
+  % The path is computed, field2 and field4 are read from the storage
+  Update1=#{
+    <<"args1">>=>[<<"/root/subscribe_read_args">>,<<"value1">>,<<"stored2">>],
+    <<"args2">>=>[<<"value1">>,<<"stored4">>]
+  },
+  Update1=Read([<<"field1">>],#{<<".object">>=>Object,<<"field1">>=><<"value1">>}),
+
+  % To build the path the object reads its folder and name by itself
+  [
+    [Object,[<<".folder">>,<<".name">>]],
+    [Object,[<<".path">>,<<"field2">>,<<"field4">>]]
+  ]=[Args||{_,{ecomet_object,read_fields,Args},_}<-meck:history(ecomet_object)],
+
+  %--------Update of the other field----------------------------
+  % The functions are not affected, their arguments are not needed
+  meck:reset(ecomet_object),
+  Update2=#{<<"field3">>=><<"value3">>},
+  Update2=Read([<<"field3">>],#{<<".object">>=>Object,<<"field3">>=><<"value3">>}),
+  0=meck:num_calls(ecomet_object,read_fields,'_'),
+
+  %--------Create-----------------------------------------------
+  % All the fields are updated, only the path is to be computed
+  meck:reset(ecomet_object),
+  Create=#{
+    <<"args1">>=>[<<"/root/subscribe_read_args">>,<<"value1">>,none],
+    <<"args2">>=>[<<"value1">>,none],
+    <<"field3">>=>none
+  },
+  Create=Read(Deps,#{<<".object">>=>Object,<<"field1">>=><<"value1">>}),
+  [
+    [Object,[<<".folder">>,<<".name">>]],
+    [Object,[<<".path">>]]
+  ]=[Args||{_,{ecomet_object,read_fields,Args},_}<-meck:history(ecomet_object)],
+
+  meck:unload(ecomet_object),
+
+  ok=ecomet:delete_object(ecomet:open(OID)),
+  ok.
 
 get_alias(_Config)->
   ecomet_user:on_init_state(),
